@@ -78,14 +78,19 @@ for (const skill of incoming.skills) {
   if (!skill.files) continue;
   // A new name each time, as for \`put\` in runtime.ts.
   const staging = mkdtempSync(join(store, "." + skill.name + "-"));
-  for (const file of skill.files) {
-    const target = resolve(staging, file.path);
-    if (!target.startsWith(staging + "/")) throw new Error("Unsafe path in " + skill.name + ": " + file.path);
-    mkdirSync(dirname(target), { recursive: true });
-    writeFileSync(target, Buffer.from(file.data, "base64"), { mode: file.executable ? 0o755 : 0o644 });
+  try {
+    for (const file of skill.files) {
+      const target = resolve(staging, file.path);
+      if (!target.startsWith(staging + "/")) throw new Error("Unsafe path in " + skill.name + ": " + file.path);
+      mkdirSync(dirname(target), { recursive: true });
+      writeFileSync(target, Buffer.from(file.data, "base64"), { mode: file.executable ? 0o755 : 0o644 });
+    }
+    rmSync(join(store, skill.name), { recursive: true, force: true });
+    renameSync(staging, join(store, skill.name));
+  } finally {
+    // Gone already once renamed. Otherwise a failed write left it, and the next try makes another.
+    rmSync(staging, { recursive: true, force: true });
   }
-  rmSync(join(store, skill.name), { recursive: true, force: true });
-  renameSync(staging, join(store, skill.name));
 }
 for (const name of Object.keys(previous.skills)) if (!wanted.has(name)) rmSync(join(store, name), { recursive: true, force: true });
 
@@ -149,6 +154,12 @@ export async function syncSkills(box: Box, state: SkillsState, files: (name: str
     { [`${root}/skills.mjs`]: applyScript, [incoming]: JSON.stringify({ fingerprint: state.fingerprint, skills, instructions: state.instructions }) },
     { mode: 0o600 },
   );
-  await check(box, `. ${root}/env && node ${root}/skills.mjs ${root} ${incoming}`, "Syncing skills");
+  try {
+    await check(box, `. ${root}/env && node ${root}/skills.mjs ${root} ${incoming}`, "Syncing skills");
+  } catch (error) {
+    // The script removes it only when it finishes, and the next try sends another.
+    await box.run(`rm -f ${incoming}`).catch(() => {});
+    throw error;
+  }
   return true;
 }
