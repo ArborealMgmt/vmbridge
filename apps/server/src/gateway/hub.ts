@@ -175,6 +175,7 @@ export class Hub extends EventEmitter<HubEvents> {
     this.schedules = store.snapshots<ScheduledTasks>("scheduled_tasks");
     this.sequence = settings.get("shellSequence");
     fleet.onConnect = (vmId, backend) => this.attach(vmId, backend);
+    fleet.load = (vm) => this.load(vm);
     fleet.on("waking", (vmId, fromSleep) => this.showWake(vmId, fromSleep));
     fleet.on("wakeFailed", (vmId, reason) => this.showWakeFailed(vmId, reason));
     fleet.on("awake", (vmId) => {
@@ -1045,7 +1046,6 @@ export class Hub extends EventEmitter<HubEvents> {
         if (threadId) {
           const placed = await this.fleet.placeThread(project.id, {
             only: await this.branchHolders(project.id, launchBranch(payload.workspaceStrategy)),
-            load: (vm) => this.load(vm),
             placed: (id) => this.launches.set(threadId!, { vmId: id, at: Date.now() }),
             progress: report,
           });
@@ -1142,7 +1142,6 @@ export class Hub extends EventEmitter<HubEvents> {
   placeOpenCode(projectId: string, progress: (step: string) => void, detail: (text: string) => void) {
     return this.fleet.placeThread(projectId, {
       detail,
-      load: (vm) => this.load(vm),
       placed: (vmId) => this.launches.set(`opencode:${crypto.randomUUID()}`, { vmId, at: Date.now() }),
       progress,
       forOpenCode: true,

@@ -35,18 +35,24 @@ export function hasRoom(load: VmLoad) {
   return !load.disk || load.disk.total - load.disk.used >= minDiskFree;
 }
 
+const share = (load: VmLoad) => load.turns / load.vcpus;
+const leastLoadedAwake = (loads: readonly VmLoad[]) => loads.filter((load) => load.awake).sort((a, b) => share(a) - share(b));
+
+/** The least loaded awake VM with room, else the first sleeping one with room. */
+export function roomiest(loads: readonly VmLoad[]) {
+  return leastLoadedAwake(loads).find(hasRoom) ?? loads.find((load) => !load.awake && hasRoom(load));
+}
+
 /**
  * Where a new top-level thread goes, given its project's VMs with the primary first: the least loaded awake
- * VM with room, else a sleeping one with room, else a new VM when allowed, else the least loaded awake VM
- * (the primary when none is awake) even without room. Null when there is no VM and none may be created.
+ * VM with room, else a sleeping one with room, else another VM when allowed, else the least loaded awake VM
+ * (the primary when none is awake) even without room. Null when there is no VM and none may be added.
  */
 export function choose(loads: readonly VmLoad[], canCreate: boolean): Choice | null {
-  const share = (load: VmLoad) => load.turns / load.vcpus;
-  const awake = loads.filter((load) => load.awake).sort((a, b) => share(a) - share(b));
-  const roomy = awake.find(hasRoom) ?? loads.find((load) => !load.awake && hasRoom(load));
+  const roomy = roomiest(loads);
   if (roomy) return { kind: "use", load: roomy, room: true };
   if (canCreate) return { kind: "create" };
-  const fallback = awake[0] ?? loads[0];
+  const fallback = leastLoadedAwake(loads)[0] ?? loads[0];
   return fallback ? { kind: "use", load: fallback, room: false } : null;
 }
 

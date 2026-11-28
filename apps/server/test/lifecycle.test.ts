@@ -519,13 +519,13 @@ describe("placing new threads", () => {
     const context = setup();
     context.fleet.onConnect = async () => {};
     context.store.insertProject({ id: "p1", url: "https://github.com/acme/app.git", branch: null, title: "app", createdAt: 0 });
-    const primary = await context.fleet.place("p1");
     const turns = new Map<string, number>();
+    context.fleet.load = (vm): VmLoad => ({ vmId: vm.id, awake: Boolean(context.fleet.backend(vm.id)), turns: turns.get(vm.id) ?? 0, vcpus: 2, memory: null, disk: null });
+    const primary = await context.fleet.place("p1");
     const claimed: string[] = [];
     const placeThread = (only?: ReadonlySet<string>) =>
       context.fleet.placeThread("p1", {
         only,
-        load: (vm): VmLoad => ({ vmId: vm.id, awake: Boolean(context.fleet.backend(vm.id)), turns: turns.get(vm.id) ?? 0, vcpus: 2, memory: null, disk: null }),
         placed: (vmId) => claimed.push(vmId),
         progress: () => {},
       });
@@ -551,6 +551,43 @@ describe("placing new threads", () => {
     expect(store.vm(second.vmId)).toMatchObject({ provider: "boxd", size: store.vm(primary)!.size });
     expect(store.project("p1")?.vms.map((entry) => entry.vmId)).toEqual([primary, second.vmId]);
     expect(store.project("p1")?.vms[1]?.checkoutPath).toBe("/workspace/app");
+  });
+
+  test("a new repository shares a VM that has room, and gets a new VM once none has", async () => {
+    const { primary, turns, fleet, store, events } = await placed();
+    store.insertProject({ id: "p2", url: "https://github.com/acme/web.git", branch: null, title: "web", createdAt: 0 });
+    events.length = 0;
+    expect(await fleet.place("p2")).toBe(primary);
+    expect(events).not.toContain("create");
+    expect(store.project("p2")?.vms.map((entry) => [entry.vmId, entry.checkoutPath])).toEqual([[primary, "/workspace/web"]]);
+
+    turns.set(primary, 4);
+    store.insertProject({ id: "p3", url: "https://github.com/acme/api.git", branch: null, title: "api", createdAt: 0 });
+    const third = await fleet.place("p3");
+    expect(third).not.toBe(primary);
+    expect(events).toContain("create");
+  });
+
+  test("a full repository's next thread goes to another repository's VM with room before a new VM", async () => {
+    const { primary, turns, fleet, store, events, placeThread } = await placed();
+    turns.set(primary, 4);
+    store.insertProject({ id: "p2", url: "https://github.com/acme/web.git", branch: null, title: "web", createdAt: 0 });
+    const other = await fleet.place("p2");
+    expect(other).not.toBe(primary);
+    events.length = 0;
+    expect(await placeThread()).toEqual({ vmId: other, notice: null });
+    expect(events).not.toContain("create");
+    expect(store.project("p1")?.vms.map((entry) => [entry.vmId, entry.checkoutPath])).toEqual([
+      [primary, "/workspace/app"],
+      [other, "/workspace/app"],
+    ]);
+  });
+
+  test("a repository named like one already on the VM goes in under its owner's name", async () => {
+    const { primary, fleet, store } = await placed();
+    store.insertProject({ id: "p2", url: "https://github.com/other/app.git", branch: null, title: "app", createdAt: 0 });
+    expect(await fleet.place("p2")).toBe(primary);
+    expect(store.project("p2")?.vms[0]?.checkoutPath).toBe("/workspace/other-app");
   });
 
   test("with the budget spent, a full project gets no new VM: the thread goes to its awake VM with the busy notice", async () => {
@@ -580,7 +617,6 @@ describe("placing new threads", () => {
     const steps: string[] = [];
     const details: string[] = [];
     await fleet.placeThread("p1", {
-      load: (vm): VmLoad => ({ vmId: vm.id, awake: Boolean(fleet.backend(vm.id)), turns: 0, vcpus: 2, memory: null, disk: null }),
       placed: () => {},
       progress: (step) => steps.push(step),
       detail: (text) => details.push(text),
@@ -597,7 +633,6 @@ describe("placing new threads", () => {
     fleet.onConnect = () => t3Answers.promise;
     const details: string[] = [];
     const placement = await fleet.placeThread("p1", {
-      load: (vm): VmLoad => ({ vmId: vm.id, awake: Boolean(fleet.backend(vm.id)), turns: 0, vcpus: 2, memory: null, disk: null }),
       placed: () => {},
       progress: () => {},
       detail: (text) => details.push(text),

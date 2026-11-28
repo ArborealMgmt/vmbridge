@@ -6,7 +6,7 @@ import { hasScreen, providers, type Box, type Driver } from "./providers/index.t
 import type { CreateVm, SignIn } from "./providers/types.ts";
 import { BudgetReached } from "./budget.ts";
 import { envVars, type Settings, type Secrets } from "./settings.ts";
-import { busyNotice, choose, maxVmsPerProject, overflowRetryMs, type VmLoad } from "./placement.ts";
+import { busyNotice, choose, labelVcpus, maxVmsPerProject, overflowRetryMs, roomiest, type VmLoad } from "./placement.ts";
 import { primaryVm, type ProjectRow, type Store, type VmRow } from "./store.ts";
 import { sleep, type OpenSocket } from "./runtime.ts";
 import type { Traffic } from "./traffic.ts";
@@ -168,6 +168,16 @@ export class Fleet extends EventEmitter<FleetEvents> {
 
   /** Providers connected by signing in (see `ProviderDefinition.signIn`). */
   signIns: Partial<Record<ProviderId, SignIn & { connection(): string | null }>> = {};
+
+  /** How busy a VM is, for placing threads and repositories. The hub sets it: it knows what runs on each VM. */
+  load: (vm: VmRow) => VmLoad = (vm) => ({
+    vmId: vm.id,
+    awake: Boolean(this.backend(vm.id)),
+    turns: 0,
+    vcpus: labelVcpus(providers[vm.provider].sizes[vm.size]),
+    memory: null,
+    disk: null,
+  });
 
   /** Why new VMs and wakes are refused now, such as a spent budget (see `Budget.refusal`). Null: they are not. */
   refusal: () => string | null = () => null;
@@ -896,7 +906,8 @@ export class Fleet extends EventEmitter<FleetEvents> {
     const box = waking ?? (this.machineReady(vmId) ? this.boxes.get(vmId) : undefined);
     if (!vm || !box) throw new Error(`VM ${vmId} is not awake.`);
     const release = this.lease(vmId);
-    // It starts in the checkout this VM holds. Clients can work in any folder on the VM, such as a worktree.
+    // It starts in the first checkout this VM holds. Clients can work in any folder on the VM, such as another
+    // repository's checkout or a worktree.
     const checkout = this.store.projects().flatMap((project) => project.vms).find((entry) => entry.vmId === vmId)?.checkoutPath ?? checkoutRoot;
     const password = vm.opencodePassword ?? newToken();
     if (!vm.opencodePassword) this.store.updateVm(vmId, { opencodePassword: password });
@@ -1013,7 +1024,6 @@ export class Fleet extends EventEmitter<FleetEvents> {
     options: {
       /** Only these VMs, as when the thread starts from a branch only they have, unless none of them can take it. */
       only?: ReadonlySet<string>;
-      load: (vm: VmRow) => VmLoad;
       placed: (vmId: string) => void;
       progress: (detail: string) => void;
       /** What the current step is doing now, while a VM wakes. */
@@ -1022,7 +1032,7 @@ export class Fleet extends EventEmitter<FleetEvents> {
       forOpenCode?: boolean;
     },
   ): Promise<ThreadPlacement> {
-    const { only, load, placed, progress, detail, forOpenCode = false } = options;
+    const { only, placed, progress, detail, forOpenCode = false } = options;
     return this.exclusive(`project:${projectId}`, async () => {
       const primary = await this.placePrimary(projectId, progress, detail, forOpenCode);
       // VMs that failed to wake or set up during this placement.
@@ -1034,7 +1044,7 @@ export class Fleet extends EventEmitter<FleetEvents> {
           return vm && vm.state !== "gone" && !failed.has(vmId) ? [vm] : [];
         });
         const holders = only ? vms.filter((vm) => only.has(vm.id)) : [];
-        const loads = (holders.length ? holders : vms).map(load);
+        const loads = (holders.length ? holders : vms).map(this.load);
         const retryAt = (this.overflowFailedAt.get(projectId) ?? -Infinity) + overflowRetryMs;
         // A new VM would not have the branch either.
         const choice = choose(loads, !holders.length && project.vms.length < maxVmsPerProject && Date.now() >= retryAt);
@@ -1089,18 +1099,30 @@ export class Fleet extends EventEmitter<FleetEvents> {
     return vmId;
   }
 
-  /** Gives a project another VM: an idle one holding no project if one matches, else a new one. */
+  /**
+   * Gives a project another VM: one of the provider and size it asks for that has room (see `roomiest`), whichever
+   * repositories it already holds, else a new one. Repositories share VMs so a VM's memory and CPUs are not left idle.
+   */
   private async addVm(
     project: ProjectRow,
     progress: (detail: string) => void,
     target: { provider: ProviderId; size: VmSize; discardOnError?: boolean },
   ): Promise<string> {
-    const taken = new Set(this.store.projects().flatMap((p) => p.vms.map((entry) => entry.vmId)));
-    const free = this.store
+    const candidates = this.store
       .vms()
-      .find((vm) => vm.provider === target.provider && vm.size === target.size && !taken.has(vm.id) && vm.state !== "gone" && vm.state !== "error" && vm.sandboxId);
-    progress(free ? "Using an idle VM" : `Creating a VM on ${providers[target.provider].label}`);
-    const vmId = free?.id ?? (await this.create(target)).id;
+      .filter(
+        (vm) =>
+          vm.provider === target.provider &&
+          vm.size === target.size &&
+          vm.state !== "gone" &&
+          vm.state !== "error" &&
+          vm.sandboxId &&
+          !project.vms.some((entry) => entry.vmId === vm.id),
+      );
+    const roomy = roomiest(candidates.map(this.load));
+    const shared = roomy && this.store.vm(roomy.vmId);
+    progress(shared ? `Using ${shared.name}` : `Creating a VM on ${providers[target.provider].label}`);
+    const vmId = shared ? shared.id : (await this.create(target)).id;
     this.store.addProjectVm(project.id, vmId);
     this.emit("changed");
     return vmId;
@@ -1341,7 +1363,17 @@ printf '%s' "$base"`,
   private async clone(vmId: string, project: ProjectRow): Promise<string> {
     const box = this.boxes.get(vmId);
     if (!box) throw new Error(`VM ${vmId} is not connected.`);
-    const path = `${checkoutRoot}/${repoName(project.url)}`;
+    // Repositories share VMs, so one with the same name as another already here goes in under its owner's name too.
+    const used = new Set(
+      this.store
+        .projects()
+        .filter((other) => other.id !== project.id)
+        .flatMap((other) => other.vms.filter((entry) => entry.vmId === vmId).map((entry) => entry.checkoutPath)),
+    );
+    const name = repoName(project.url);
+    const owner = URL.parse(project.url)?.pathname.split("/").filter(Boolean).at(-2);
+    const names = owner ? [name, `${owner}-${name}`] : [name];
+    const path = [...names, `${name}-${project.id}`].map((folder) => `${checkoutRoot}/${folder}`).find((candidate) => !used.has(candidate))!;
     const branch = project.branch ? `--branch ${quote(project.branch)} ` : "";
     const result = await box.run(
       `set -eu

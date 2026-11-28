@@ -9,8 +9,7 @@ import { Rpc, type RpcClient } from "../src/gateway/rpc.ts";
 import type { Traffic } from "../src/traffic.ts";
 import { machineName, Settings } from "../src/settings.ts";
 import type { Wire } from "../src/gateway/types.ts";
-import type { VmLoad } from "../src/placement.ts";
-import { Store, type ProjectRow, type VmRow } from "../src/store.ts";
+import { Store, type ProjectRow } from "../src/store.ts";
 import type { Backend } from "../src/vm/backend.ts";
 import { testEncryption } from "./key.ts";
 
@@ -96,8 +95,8 @@ describe("routing a project on two VMs", () => {
   test("a thread placed on a busy VM shows why in its setup, and counts toward that VM until T3 lists it", async () => {
     const { store, hub } = setup();
     const seen: number[] = [];
-    const placeThread = async (_projectId: string, options: { load: (vm: VmRow) => VmLoad; placed: (vmId: string) => void }) => {
-      seen.push(options.load(store.vm("vm1")!).turns);
+    const placeThread = async (_projectId: string, options: { placed: (vmId: string) => void }) => {
+      seen.push(hub.fleet.load(store.vm("vm1")!).turns);
       options.placed("vm1");
       return { vmId: "vm1", notice: "This VM is running 4 threads on 2 vCPUs, so this one may be slow." };
     };
@@ -129,8 +128,8 @@ describe("routing a project on two VMs", () => {
     const fleet = Object.assign(new EventEmitter(), { backend: () => undefined }) as unknown as Fleet;
     const hub = new Hub(store, new Settings(store.db), fleet, { record: () => {} } as unknown as Traffic, unmeasured);
     const seen: Record<string, number> = {};
-    const placeThread = async (_projectId: string, options: { load: (vm: VmRow) => VmLoad; placed: (vmId: string) => void }) => {
-      for (const vmId of ["vm1", "vm2"]) seen[vmId] = options.load(store.vm(vmId)!).turns;
+    const placeThread = async (_projectId: string, options: { placed: (vmId: string) => void }) => {
+      for (const vmId of ["vm1", "vm2"]) seen[vmId] = fleet.load(store.vm(vmId)!).turns;
       options.placed("vm2");
       return { vmId: "vm2", notice: null };
     };
@@ -421,7 +420,7 @@ describe("rpc", () => {
       // The first retry lands on vm1, the second, seeing it, on vm2 with a busy notice.
       let calls = 0;
       const turnsSeen: number[] = [];
-      const placeThread = async (_projectId: string, options: { load: (vm: VmRow) => VmLoad; placed: (vmId: string) => void }) => {
+      const placeThread = async (_projectId: string, options: { placed: (vmId: string) => void }) => {
         const vmId = calls++ === 0 ? "vm1" : "vm2";
         await Bun.sleep(calls === 1 ? 1 : 5);
         options.placed(vmId);
@@ -438,8 +437,8 @@ describe("rpc", () => {
       expect(store.threadVm(a.payload.threadId as string)).toBe("vm1");
       // vm2 no longer counts the losing thread toward its load.
       Object.assign(fleet, {
-        placeThread: async (_projectId: string, options: { load: (vm: VmRow) => VmLoad }) => {
-          turnsSeen.push(options.load(store.vm("vm1")!).turns, options.load(store.vm("vm2")!).turns);
+        placeThread: async () => {
+          turnsSeen.push(fleet.load(store.vm("vm1")!).turns, fleet.load(store.vm("vm2")!).turns);
           return { vmId: "vm1", notice: null };
         },
       });
