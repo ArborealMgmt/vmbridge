@@ -741,9 +741,16 @@ export class Admin {
     try {
       back = await this.deps.boat.finish(new URL(request.url).searchParams);
     } catch (error) {
+      if (error instanceof BoatSignInError && error.unmatched) {
+        // Anyone can send these, and they change nothing, so they never flag Boat in the dashboard.
+        this.deps.traffic.refused({ path: "Boat sign-in callback", reason: error.message });
+        return go("/dashboard?view=accounts&tab=provider", error.outcome);
+      }
       this.deps.traffic.record({ kind: "provider", operation: "connect Boat", provider: "boat", status: "error", reason: message(error) });
       return go("/dashboard?view=accounts&tab=provider", error instanceof BoatSignInError ? error.outcome : "failed");
     }
+    // Puts right an earlier failed connect, which would otherwise flag Boat for a day.
+    this.deps.traffic.record({ kind: "provider", operation: "connect Boat", provider: "boat", status: "ok" });
     this.signInChanged("boat");
     if (!this.deps.settings.get("providers").includes("boat")) {
       try {
