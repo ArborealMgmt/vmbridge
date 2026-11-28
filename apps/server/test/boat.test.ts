@@ -1,4 +1,9 @@
-import { describe, expect, setSystemTime, test } from "bun:test";
+import { describe, expect, setSystemTime, spyOn, test } from "bun:test";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { openDatabase } from "../src/bun/sqlite.ts";
+import { dashboardKey, databasePath, start } from "../src/index.ts";
 import { boat, boatCredentials, boatProvider } from "../src/providers/boat.ts";
 import { BoatSignIn, boatClientId } from "../src/providers/boat-sign-in.ts";
 import type { Credentials } from "../src/providers/types.ts";
@@ -334,6 +339,67 @@ describe("Boat callback page", () => {
   test("refuses a state that is not an http(s) origin", async () => {
     for (const origin of ["javascript:alert(1)", "https://a.example/path", "https://user@a.example", "<script>"]) {
       expect(callback(stateFor(origin)).status).toBe(400);
+    }
+  });
+});
+
+describe("Boat connect callback", () => {
+  test("a connect that works clears an earlier failed one, and a link opened again flags nothing", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "vmbridge-boat-connect-"));
+    const keys = dashboardKey(dir);
+    await keys.set("boat connect test password");
+    keys.close();
+    const realFetch = globalThis.fetch;
+    const tokenAnswers = [json({ error: "invalid_grant" }, 400), json(tokens(1))];
+    globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+      const url = new URL(input instanceof Request ? input.url : String(input));
+      if (url.hostname !== "boat.dev") return realFetch(input, init);
+      if (url.pathname.endsWith("/oauth2/token")) return tokenAnswers.shift()!;
+      if (url.pathname.endsWith("/me")) return json({ user: { login: "someone" } });
+      // Boat is then connected but not added, so no base snapshot build starts in the background.
+      return json({ error: { code: "unauthorized", message: "Not in this test." } }, 401);
+    }) as typeof fetch;
+    const quiet = spyOn(console, "error").mockImplementation(() => {});
+    const bridge = await start({ dir, host: "127.0.0.1", port: 0 });
+    try {
+      const base = `http://127.0.0.1:${bridge.port}`;
+      const login = await fetch(`${base}/admin/api/login`, { method: "POST", headers: { "content-type": "application/json", origin: base }, body: JSON.stringify({ key: "boat connect test password" }) });
+      const cookie = login.headers.get("set-cookie")!.split(";")[0]!;
+      const connect = async () => {
+        const response = await fetch(`${base}/admin/api/providers/boat/connect`, {
+          method: "POST",
+          headers: { cookie, origin: base, "content-type": "application/json" },
+          body: JSON.stringify({ back: "/dashboard?view=accounts" }),
+        });
+        return new URL(((await response.json()) as { url: string }).url).searchParams.get("state")!;
+      };
+      const callback = async (state: string) => {
+        const response = await fetch(`${base}/admin/api/providers/boat/callback?code=c&state=${encodeURIComponent(state)}`, { redirect: "manual" });
+        return new URL(response.headers.get("location")!, base).searchParams.get("boat");
+      };
+      // What flags Boat as needing attention (Traffic.problems), narrowed to connecting.
+      const failedConnects = () => {
+        const db = openDatabase(databasePath(dir));
+        const rows = db.all<{ reason: string }>("SELECT reason FROM errors WHERE operation = 'connect Boat' AND resolved = 0").map((row) => row.reason);
+        db.close();
+        return rows;
+      };
+
+      expect(await callback(await connect())).toBe("refused");
+      expect(failedConnects()).toEqual(["Boat did not accept the sign-in. Connect again."]);
+
+      const state = await connect();
+      expect(await callback(state)).toBe("not-added");
+      expect(failedConnects()).toEqual([]);
+
+      // The same link again, as when the callback page is opened twice.
+      expect(await callback(state)).toBe("invalid");
+      expect(failedConnects()).toEqual([]);
+    } finally {
+      await bridge.stop();
+      globalThis.fetch = realFetch;
+      quiet.mockRestore();
+      rmSync(dir, { recursive: true, force: true });
     }
   });
 });

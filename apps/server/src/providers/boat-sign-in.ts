@@ -93,6 +93,11 @@ export class BoatSignInError extends Error {
   constructor(
     readonly outcome: BoatOutcome,
     message: string,
+    /**
+     * No connect started here matches it: a link opened again, a callback that arrived twice, or anyone's guess. It
+     * changed nothing, so it is no failure of the Boat connection.
+     */
+    readonly unmatched = false,
   ) {
     super(message);
   }
@@ -179,7 +184,7 @@ export class BoatSignIn implements SignIn {
     const text = this.secrets.get(pendingName);
     const pending = text ? (JSON.parse(text) as Pending) : null;
     const state = query.get("state");
-    if (!pending || !state || !same(state, pending.state)) throw new BoatSignInError("invalid", "This Boat sign-in link is not for this VM Bridge. Connect again from Accounts.");
+    if (!pending || !state || !same(state, pending.state)) throw new BoatSignInError("invalid", "This Boat sign-in link is not for this VM Bridge. Connect again from Accounts.", true);
     // One use only.
     this.secrets.set(pendingName, null);
     if (Date.now() - pending.startedAt > pendingMs) throw new BoatSignInError("expired", "The Boat sign-in took too long. Connect again.");
