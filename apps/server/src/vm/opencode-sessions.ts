@@ -128,8 +128,8 @@ const usefulBranch = (worktree: { name: string; branch: string }) => worktree.br
  * project's checkout on this VM, or a worktree `vb opencode` noted there: the rest are in folders VM Bridge does not
  * manage, or worktrees since removed, which `vb opencode resume` cannot open.
  */
-export function describeOpenCodeSessions(sessions: readonly OpenCodeSession[], vmId: string, store: Pick<Store, "projects" | "openCodeWorktrees">): VmOpenCodeSession[] {
-  const described: VmOpenCodeSession[] = [];
+export function describeOpenCodeSessions(sessions: readonly OpenCodeSession[], vmId: string, store: Pick<Store, "projects" | "openCodeWorktrees">) {
+  const described: Omit<VmOpenCodeSession, "pullRequest">[] = [];
   const projects = store.projects().flatMap((project) => {
     const checkout = project.vms.find((entry) => entry.vmId === vmId)?.checkoutPath;
     return checkout ? [{ project, checkout, worktrees: store.openCodeWorktrees(project.id).filter((row) => row.vmId === vmId) }] : [];

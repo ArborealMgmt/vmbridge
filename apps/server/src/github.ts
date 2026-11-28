@@ -119,3 +119,38 @@ export async function fetchPullRequestStatus(repository: string, branch: string,
   const decision = found?.reviewDecision;
   return { ...pull, checks: (rollup ? checksByState[rollup] : undefined) ?? null, review: (decision ? reviewByDecision[decision] : undefined) ?? null };
 }
+
+/** How long a branch's pull request is kept before it is looked up again, while the dashboard asks for it. */
+const pullRequestMaxAgeMs = 3 * 60_000;
+
+/**
+ * The pull requests of the branches the dashboard shows sessions on. `get` answers from what it last looked up and
+ * starts a lookup when that is missing or old, calling `changed` when the answer differs. Branches are looked up only
+ * with a GitHub token, as GitHub allows few requests without one.
+ */
+export class PullRequests {
+  private readonly held = new Map<string, { pullRequest: PullRequest | null; at: number }>();
+  private readonly looking = new Set<string>();
+
+  constructor(
+    private readonly token: () => string | undefined,
+    private readonly changed: () => void,
+    private readonly fetch = fetchPullRequest,
+  ) {}
+
+  get(repository: string, branch: string): PullRequest | null {
+    const key = `${repository}#${branch}`;
+    const held = this.held.get(key);
+    const token = this.token();
+    if (token && !this.looking.has(key) && (!held || Date.now() - held.at >= pullRequestMaxAgeMs)) {
+      this.looking.add(key);
+      void this.fetch(repository, branch, token)
+        .then((pullRequest) => {
+          this.held.set(key, { pullRequest, at: Date.now() });
+          if (JSON.stringify(pullRequest) !== JSON.stringify(held?.pullRequest ?? null)) this.changed();
+        })
+        .finally(() => this.looking.delete(key));
+    }
+    return held?.pullRequest ?? null;
+  }
+}

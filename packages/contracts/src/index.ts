@@ -207,6 +207,8 @@ export interface VmSession {
   agent: SessionAgent | null;
   activity: SessionActivity;
   updatedAt: string | null;
+  /** The pull request from the thread's branch, when it has one and VM Bridge has a GitHub token. */
+  pullRequest: PullRequest | null;
 }
 
 /**
@@ -238,6 +240,8 @@ export interface VmOpenCodeSession {
   updatedAt: number;
   /** Reopens its worktree from a terminal in a clone of the repository. Null for the checkout, which has no worktree to open. */
   resumeCommand: string | null;
+  /** The pull request from its branch, when it has one and VM Bridge has a GitHub token. */
+  pullRequest: PullRequest | null;
 }
 
 /** Used and total, in bytes. */

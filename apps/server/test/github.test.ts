@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, mock, spyOn, test } from "bun:test";
-import { fetchGitHubAccount, fetchPullRequest, GitHubRejected } from "../src/github.ts";
+import type { PullRequest } from "@vmbridge/contracts";
+import { fetchGitHubAccount, fetchPullRequest, GitHubRejected, PullRequests } from "../src/github.ts";
 
 const answer = (response: Response) => spyOn(globalThis, "fetch").mockResolvedValue(response);
 
@@ -64,5 +65,27 @@ describe("a branch's pull request", () => {
     expect(await fetchPullRequest("acme/forge", "opencode/ab12cd34")).toBeNull();
     spyOn(globalThis, "fetch").mockRejectedValue(new Error("offline"));
     expect(await fetchPullRequest("acme/forge", "opencode/ab12cd34")).toBeNull();
+  });
+});
+
+describe("session pull requests", () => {
+  const pull: PullRequest = { number: 166, url: "https://github.com/acme/app/pull/166", state: "open" };
+
+  test("answers from the last lookup, looking each branch up once and saying when an answer arrives", async () => {
+    let changes = 0;
+    const lookup = mock(async () => pull);
+    const pulls = new PullRequests(() => "github_pat_right", () => changes++, lookup);
+    expect(pulls.get("acme/app", "fix/rows")).toBeNull();
+    expect(pulls.get("acme/app", "fix/rows")).toBeNull();
+    await Bun.sleep(0);
+    expect(pulls.get("acme/app", "fix/rows")).toEqual(pull);
+    expect(lookup).toHaveBeenCalledTimes(1);
+    expect(changes).toBe(1);
+  });
+
+  test("asks GitHub nothing without a token", () => {
+    const lookup = mock(async () => pull);
+    expect(new PullRequests(() => undefined, () => {}, lookup).get("acme/app", "fix/rows")).toBeNull();
+    expect(lookup).not.toHaveBeenCalled();
   });
 });

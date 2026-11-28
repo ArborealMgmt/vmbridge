@@ -53,10 +53,10 @@ import { useAction } from "@/hooks/use-action";
 import { sinceText } from "@/lib/devices";
 import { cn } from "@/lib/utils";
 import { ago, api, useTick } from "./api.ts";
-import { AgentLogo, Logo, ProjectIcon, ProviderLogo } from "./brand.tsx";
+import { Logo, ProjectIcon, ProviderLogo } from "./brand.tsx";
 import { CopyButton } from "./CopyButton.tsx";
-import { ConnectOpenCode, OpenCodeSessionItem } from "./OpenCode.tsx";
-import { SessionStatus } from "./SessionStatus.tsx";
+import { ConnectOpenCode } from "./OpenCode.tsx";
+import { AgentAvatar, OpenCodeSessionItem, T3SessionItem } from "./SessionRow.tsx";
 
 /** A connection animates while it carried a request this recently. */
 const flowWindowMs = 8_000;
@@ -224,12 +224,6 @@ function CloudflareUpdate({ version }: { version: string }) {
   );
 }
 
-/** An agent's logo, or its first letter when VM Bridge has no logo for it. */
-function AgentAvatar({ agent, className }: { agent: SessionAgent; className?: string }) {
-  if (agent.kind) return <AgentLogo agent={agent.kind} bare className={className} />;
-  return <span className={cn("grid shrink-0 place-items-center text-[11px] font-semibold text-muted-foreground", className)}>{agent.name.slice(0, 1).toUpperCase()}</span>;
-}
-
 /** Every agent with a session on a VM, once each, side by side: without tiles, overlapping logos would run together. */
 function AgentStack({ agents }: { agents: SessionAgent[] }) {
   const unique = [...new Map(agents.map((agent) => [agent.kind ?? agent.name, agent])).values()];
@@ -249,6 +243,8 @@ function VmCard({ data }: NodeProps<VmNode>) {
   const settling = vm.state === "provisioning" || vm.state === "starting";
   // Three rows at most, so every card keeps the height the layout spaces them by.
   const shown = projects.length > 3 ? projects.slice(0, 2) : projects;
+  const sessionCount = vm.sessions.length + vm.openCodeSessions.length;
+  const agents = [...vm.sessions.flatMap((session) => (session.agent ? [session.agent] : [])), ...vm.openCodeSessions.map((): SessionAgent => ({ kind: "opencode", name: "OpenCode" }))];
   return (
     <div
       className={cn(
@@ -264,12 +260,12 @@ function VmCard({ data }: NodeProps<VmNode>) {
           <div className="truncate font-medium">{vm.name}</div>
           <div className="truncate text-xs text-muted-foreground">{vm.sizeLabel}</div>
         </div>
-        {vm.sessions.length > 0 && (
+        {sessionCount > 0 && (
           <span className="flex shrink-0 items-center gap-2.5 self-start text-xs text-muted-foreground">
-            <AgentStack agents={vm.sessions.flatMap((session) => (session.agent ? [session.agent] : []))} />
-            <span className="flex items-center gap-1.5" title={`${vm.sessions.length} ${vm.sessions.length === 1 ? "session" : "sessions"}`}>
+            <AgentStack agents={agents} />
+            <span className="flex items-center gap-1.5" title={`${sessionCount} ${sessionCount === 1 ? "session" : "sessions"}`}>
               <HugeiconsIcon icon={Message01Icon} className="size-3.5 text-faint" strokeWidth={1.75} />
-              {vm.sessions.length}
+              {sessionCount}
             </span>
           </span>
         )}
@@ -873,30 +869,11 @@ function VmDetails({ vm, overview, now, onClose }: { vm: VmInfo; overview: Overv
           <h3 className="text-xs font-medium text-muted-foreground">Sessions</h3>
           {vm.sessions.length + vm.openCodeSessions.length === 0 && <p className="text-[13px] text-muted-foreground">No sessions.</p>}
           <ItemGroup className="gap-1.5">
-            {vm.sessions.map((session) => {
-              const project = overview.projects.find((entry) => entry.id === session.projectId);
-              return (
-                <Item key={session.threadId} variant="outline" size="sm">
-                  {project && (
-                    <ItemMedia className="self-start pt-0.5" title={project.title}>
-                      <ProjectIcon icon={project.icon} className="size-5" />
-                    </ItemMedia>
-                  )}
-                  <ItemContent>
-                    <ItemTitle className="w-full justify-between">
-                      <span className="truncate">{session.title}</span>
-                      <SessionStatus activity={session.activity} />
-                    </ItemTitle>
-                    <ItemDescription className="flex min-w-0 items-center gap-1.5 text-xs">
-                      {session.agent && <AgentAvatar agent={session.agent} className="size-4" />}
-                      <span className="truncate">{[session.agent?.name, session.model].filter(Boolean).join(" · ") || "No model"}</span>
-                    </ItemDescription>
-                  </ItemContent>
-                </Item>
-              );
-            })}
+            {vm.sessions.map((session) => (
+              <T3SessionItem key={session.threadId} session={session} project={overview.projects.find((project) => project.id === session.projectId)} />
+            ))}
             {vm.openCodeSessions.map((session) => (
-              <OpenCodeSessionItem key={session.id} session={session} />
+              <OpenCodeSessionItem key={session.id} session={session} project={overview.projects.find((project) => project.id === session.projectId)} />
             ))}
           </ItemGroup>
         </section>

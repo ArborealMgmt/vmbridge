@@ -20,7 +20,7 @@ import { analyticsReport } from "./analytics.ts";
 import { InvalidSignIn, type AgentAuth, type TokenInput } from "./agent-auth/profiles.ts";
 import { InvalidPassword, TooManyAttempts, type DashboardAuth } from "./auth/dashboard.ts";
 import { testAddress } from "./connection-test.ts";
-import { fetchGitHubAccount, fetchGitHubRepos, GitHubRejected } from "./github.ts";
+import { fetchGitHubAccount, fetchGitHubRepos, GitHubRejected, type PullRequests } from "./github.ts";
 import type { Clients } from "./auth/clients.ts";
 import { message, providerValues, type Fleet } from "./fleet.ts";
 import type { Hub } from "./gateway/hub.ts";
@@ -87,6 +87,7 @@ export interface AdminDeps {
   agents: AgentAuth;
   stats: Stats;
   openCodeSessions: OpenCodeSessions;
+  pullRequests: PullRequests;
   skills: Skills;
   usage: Usage;
   budget: Budget;
@@ -786,11 +787,24 @@ export class Admin {
     const problems = this.deps.traffic.problems();
     // What T3 lists for each agent, from the VMs' last reports: its name and its models' names.
     const agentReports = new Map(hub.agents().map((report) => [report.instanceId, report]));
+    // A session's pull request, from its branch. The project's own branch is where pull requests go, so it is not asked.
+    const pullRequestOf = (projectId: string | null, branch: string | null | undefined) => {
+      const project = projects.find((entry) => entry.id === projectId);
+      const github = project && githubName(project.url);
+      if (!github || !branch || branch === "HEAD" || branch === project.branch) return null;
+      return this.deps.pullRequests.get(github, branch);
+    };
     const vms = store
       .vms()
       .filter((vm) => vm.state !== "gone")
       .map((vm): VmInfo => {
-        const idle = vm.state === "ready" && !fleet.leased(vm.id);
+        const openCodeSessions = describeOpenCodeSessions(this.deps.openCodeSessions.get(vm.id), vm.id, store).map((session) => ({
+          ...session,
+          pullRequest: pullRequestOf(session.projectId, session.branch),
+        }));
+        // The hub marks a VM busy from T3's threads only. A running OpenCode session shows the same.
+        const openCodeWorking = openCodeSessions.some((session) => session.activity.state === "working");
+        const idle = vm.state === "ready" && !openCodeWorking && !fleet.leased(vm.id);
         return {
           id: vm.id,
           name: vm.name,
@@ -799,7 +813,7 @@ export class Admin {
           sandboxId: vm.sandboxId,
           size: vm.size,
           sizeLabel: providers[vm.provider].sizes[vm.size],
-          state: vm.state,
+          state: vm.state === "ready" && openCodeWorking ? "busy" : vm.state,
           error: vm.error,
           createdAt: vm.createdAt,
           lastActivityAt: vm.lastActivityAt,
@@ -822,9 +836,10 @@ export class Admin {
               agent: driver ? { kind: agentKind(driver), name: report?.displayName ?? agentName(driver) } : null,
               activity: threadActivity(thread),
               updatedAt: typeof thread.updatedAt === "string" ? thread.updatedAt : null,
+              pullRequest: pullRequestOf(str(thread.projectId) ?? null, str(thread.branch)),
             };
           }),
-          openCodeSessions: describeOpenCodeSessions(this.deps.openCodeSessions.get(vm.id), vm.id, store),
+          openCodeSessions,
           t3Version: vm.t3Version,
           updatePending: fleet.behind(vm),
           stats: vm.state === "ready" || vm.state === "busy" ? this.deps.stats.get(vm.id) : null,
