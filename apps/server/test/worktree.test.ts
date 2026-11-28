@@ -5,8 +5,10 @@ import { join } from "node:path";
 import { devRelayHeaders, devRelayScript, findWorktreeProgram, fixWorktreeLinks, listWorktreesProgram, readWorktreeState, removeWorktreeProgram, worktreePath, worktreeStateProgram } from "../src/vm/opencode.ts";
 import { quote } from "../src/vm/runtime.ts";
 import { openDatabase } from "../src/bun/sqlite.ts";
+import type { OpenCodeWorktrees } from "@vmbridge/contracts";
+import type { Clones } from "../src/gateway/clones.ts";
 import type { Hub } from "../src/gateway/hub.ts";
-import { openCodeLauncher, syncWorktrees } from "../src/gateway/opencode-launch.ts";
+import { openCodeLauncher, syncWaitMs, syncWorktrees } from "../src/gateway/opencode-launch.ts";
 import { Traffic } from "../src/traffic.ts";
 import { Store } from "../src/store.ts";
 import { testEncryption } from "./key.ts";
@@ -223,6 +225,35 @@ describe("the resume list", () => {
       { name: "kept0001", vmId: "awake", branch: "fix/login", lastUsedAt: old },
       { name: "slept001", vmId: "asleep", branch: "opencode/slept001", lastUsedAt: old },
     ]);
+  });
+  test("answers from what VM Bridge noted when an awake VM is slow to say, and the check still updates the next answer", async () => {
+    const db = openDatabase(":memory:");
+    const store = new Store(db, testEncryption);
+    // Not on GitHub, so no pull request is looked up.
+    const project = { id: "p1", url: "https://example.com/acme/app.git", branch: null, title: "app", createdAt: 0 };
+    store.insertProject(project);
+    store.insertVm({ id: "vm1", provider: "boat", name: "vm1", size: "small", state: "ready", createdAt: 0 });
+    store.addProjectVm("p1", "vm1");
+    store.setCheckout("p1", "vm1", "/workspace/app");
+    store.addOpenCodeWorktree({ projectId: "p1", vmId: "vm1", name: "kept0001", branch: "opencode/kept0001", base: "main" }, Date.now() - 60_000);
+    const onVm = Promise.withResolvers<{ name: string; branch: string; changedAt: number }[]>();
+    const fleet = { worktreesOn: () => onVm.promise } as unknown as Hub["fleet"];
+    const clones = { find: () => project } as unknown as Clones;
+    const handle = openCodeLauncher({ store, hub: { fleet } as Hub, clones, traffic: new Traffic(db), hasKey: () => true, githubToken: () => undefined });
+    const ask = async () => {
+      const response = await handle(new Request("http://bridge.test/api/vmbridge/opencode?remote=x"));
+      return ((await response.json()) as OpenCodeWorktrees).worktrees.map((worktree) => worktree.name);
+    };
+
+    const started = Date.now();
+    expect(await ask()).toEqual(["kept0001"]);
+    expect(Date.now() - started).toBeLessThan(syncWaitMs + 400);
+    onVm.resolve([
+      { name: "kept0001", branch: "opencode/kept0001", changedAt: 1_000 },
+      { name: "found001", branch: "opencode/found001", changedAt: 2_000 },
+    ]);
+    await Bun.sleep(0);
+    expect((await ask()).sort()).toEqual(["found001", "kept0001"]);
   });
 });
 
