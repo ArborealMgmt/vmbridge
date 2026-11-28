@@ -1,5 +1,5 @@
 // `vmbridge opencode`: from a local repository to OpenCode running in a fresh worktree on one of its project's VMs.
-import type { OpenCodeLaunchEvent, OpenCodeWorktrees } from "@vmbridge/contracts";
+import type { OpenCodeLaunchEvent, OpenCodeWorktrees, PullRequest } from "@vmbridge/contracts";
 import { newToken } from "../auth/tokens.ts";
 import { message, WorktreeGone } from "../fleet.ts";
 import { fetchPullRequest } from "../github.ts";
@@ -194,6 +194,13 @@ export async function syncWorktrees(store: Store, hub: Pick<Hub, "fleet">, proje
 }
 
 /**
+ * How long the list waits for the awake VMs to say which worktrees they have. A VM just resumed after a long sleep can
+ * take seconds while its disk is still being restored, so past this the list answers from what VM Bridge noted, and
+ * the check still finishes for the next one.
+ */
+export const syncWaitMs = 500;
+
+/**
  * The worktrees of the repository at `?remote=` that are on its VMs: from what VM Bridge noted, checked against the VMs
  * that are awake, waking none. Each comes with its branch's pull request when the repository is on GitHub.
  */
@@ -205,9 +212,25 @@ async function list({ store, hub, clones, githubToken }: Deps, request: Request)
   } catch {
     // Not a remote VM Bridge can clone, so it has no project.
   }
-  if (project) await syncWorktrees(store, hub, project.id);
   const github = project ? githubName(project.url) : undefined;
   const token = githubToken();
+  // Each branch is looked up once. The noted branches start while the VMs are asked, and a branch the check turns up
+  // is looked up after.
+  const lookups = new Map<string, Promise<PullRequest | null>>();
+  const pullRequest = (branch: string) => {
+    if (!github || branch === "HEAD") return null;
+    let lookup = lookups.get(branch);
+    if (!lookup) {
+      lookup = fetchPullRequest(github, branch, token);
+      lookups.set(branch, lookup);
+    }
+    return lookup;
+  };
+  if (project) {
+    for (const row of store.openCodeWorktrees(project.id)) void pullRequest(row.branch);
+    const synced = syncWorktrees(store, hub, project.id).catch(() => {});
+    await Promise.race([synced, new Promise((resolve) => setTimeout(resolve, syncWaitMs))]);
+  }
   const answer: OpenCodeWorktrees = {
     project: project?.title ?? null,
     worktrees: await Promise.all((project ? store.openCodeWorktrees(project.id) : []).map(async (row) => {
@@ -218,7 +241,7 @@ async function list({ store, hub, clones, githubToken }: Deps, request: Request)
         base: row.base,
         vm: vm?.name ?? row.vmId,
         asleep: vm?.state !== "ready" && vm?.state !== "busy",
-        pullRequest: github && row.branch !== "HEAD" ? await fetchPullRequest(github, row.branch, token) : null,
+        pullRequest: await pullRequest(row.branch),
         lastPrompt: row.lastPrompt,
         createdAt: new Date(row.createdAt).toISOString(),
         lastUsedAt: new Date(row.lastUsedAt).toISOString(),
