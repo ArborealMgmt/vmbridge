@@ -184,6 +184,27 @@ describe("OpenCode gateway", () => {
     expect(calls.wake).toBe(0);
   });
 
+  test("a status request naming the VM state the sidebar shows answers as soon as that state changes", async () => {
+    const { gateway, store } = setup({ awake: false });
+    const fleet = (gateway as unknown as { fleet: EventEmitter }).fleet;
+    const ask = (shown: string) =>
+      send(gateway, `/opencode/p1/w/vm1/ab12cd34/vmbridge/status?vm=${shown}`, { headers: { authorization: basic(projectPassword) } }).then(
+        async (response) => ((await response.json()) as { vm: string }).vm,
+      );
+    // A state other than the one shown answers at once.
+    expect(await ask("ready")).toBe("sleeping");
+
+    let answered: string | undefined;
+    const held = ask("sleeping").then((vm) => (answered = vm));
+    await Bun.sleep(50);
+    fleet.emit("changed");
+    await Bun.sleep(50);
+    expect(answered).toBeUndefined();
+    store.updateVm("vm1", { state: "starting" });
+    fleet.emit("changed");
+    expect(await held).toBe("starting");
+  });
+
   test("relays a dev server's port with the preview's credentials, passing its own cookies both ways", async () => {
     const { gateway } = setup();
     const response = await send(gateway, `/opencode/p1/w/vm1/ab12cd34/vmbridge/port/5173/src/main.ts?v=1&auth_token=${btoa(`opencode:${projectPassword}`)}`, {
