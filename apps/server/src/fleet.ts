@@ -19,7 +19,7 @@ import { Bases } from "./vm/bases.ts";
 import { newToken } from "./auth/tokens.ts";
 import { findWorktreeProgram, fixWorktreeLinks, listWorktreesProgram, NoOpenCodeKey, openCodeBusy, OpenCodeServer, opencodePort, devRelayHeaders, devRelayPort, devRelayProgram, readWorktreeState, removeWorktreeProgram, startOpenCode, stopOpenCode, worktreeName, worktreePath, worktreeStateProgram, type WorktreeState } from "./vm/opencode.ts";
 import { syncSkills } from "./vm/skills.ts";
-import { checkoutRoot, credentialsFingerprint, prepareVm, quote, readCodexAuth, runProgram, resolveT3Version, startT3, t3Port, writeCodexAuth, writeCredentials, type VmCredentials } from "./vm/runtime.ts";
+import { checkoutRoot, cloneProgram, credentialsFingerprint, prepareVm, quote, readCodexAuth, runProgram, resolveT3Version, startT3, t3Port, writeCodexAuth, writeCredentials, type VmCredentials } from "./vm/runtime.ts";
 
 type FleetEvents = {
   /** A VM's T3 server is connected and subscribed. */
@@ -145,6 +145,8 @@ export class Fleet extends EventEmitter<FleetEvents> {
   private readonly placing = new Map<string, Promise<string>>();
   private readonly locks = new Map<string, Promise<unknown>>();
   private readonly leases = new Map<string, number>();
+  /** Checkout folders picked for a clone not recorded yet, as `vmId:path` (see `reserveCheckout`). */
+  private readonly checkoutsInFlight = new Set<string>();
   private readonly drivers = new Map<ProviderId, { signature: string; driver: Driver }>();
   /** The first VM started to read T3's configuration, shared by everyone asking at once. */
   private bootstrapping?: Promise<string>;
@@ -1149,9 +1151,10 @@ export class Fleet extends EventEmitter<FleetEvents> {
       return;
     }
     const release = this.lease(vmId);
+    const checkoutPath = this.reserveCheckout(vmId, project);
     try {
       progress("Cloning the repository");
-      const checkoutPath = await this.clone(vmId, project);
+      await this.clone(vmId, project, checkoutPath);
       if (backend) {
         progress("Registering the project with T3");
         await this.registered(vmId, project, checkoutPath, backend);
@@ -1163,8 +1166,31 @@ export class Fleet extends EventEmitter<FleetEvents> {
       this.store.setCheckout(projectId, vmId, checkoutPath);
       this.emit("changed");
     } finally {
+      this.checkoutsInFlight.delete(`${vmId}:${checkoutPath}`);
       release();
     }
+  }
+
+  /**
+   * The folder a project's checkout goes in on a VM, held until it is recorded. Repositories share VMs, so one named like
+   * another already there, or being cloned there now, goes in under its owner's name too. Picked and held in one step,
+   * so two placements at once cannot both pick the same folder.
+   */
+  private reserveCheckout(vmId: string, project: ProjectRow) {
+    const used = new Set(
+      this.store
+        .projects()
+        .filter((other) => other.id !== project.id)
+        .flatMap((other) => other.vms.filter((entry) => entry.vmId === vmId).map((entry) => entry.checkoutPath)),
+    );
+    const name = repoName(project.url);
+    const owner = URL.parse(project.url)?.pathname.split("/").filter(Boolean).at(-2);
+    const names = owner ? [name, `${owner}-${name}`] : [name];
+    const path = [...names, `${name}-${project.id}`]
+      .map((folder) => `${checkoutRoot}/${folder}`)
+      .find((candidate) => !used.has(candidate) && !this.checkoutsInFlight.has(`${vmId}:${candidate}`))!;
+    this.checkoutsInFlight.add(`${vmId}:${path}`);
+    return path;
   }
 
   /** `register`, once per VM and project while VM Bridge runs, shared by everyone asking at once. */
@@ -1360,33 +1386,11 @@ printf '%s' "$base"`,
     }
   }
 
-  private async clone(vmId: string, project: ProjectRow): Promise<string> {
+  /** Clones the project into `path` (see `cloneProgram`). */
+  private async clone(vmId: string, project: ProjectRow, path: string) {
     const box = this.boxes.get(vmId);
     if (!box) throw new Error(`VM ${vmId} is not connected.`);
-    // Repositories share VMs, so one with the same name as another already here goes in under its owner's name too.
-    const used = new Set(
-      this.store
-        .projects()
-        .filter((other) => other.id !== project.id)
-        .flatMap((other) => other.vms.filter((entry) => entry.vmId === vmId).map((entry) => entry.checkoutPath)),
-    );
-    const name = repoName(project.url);
-    const owner = URL.parse(project.url)?.pathname.split("/").filter(Boolean).at(-2);
-    const names = owner ? [name, `${owner}-${name}`] : [name];
-    const path = [...names, `${name}-${project.id}`].map((folder) => `${checkoutRoot}/${folder}`).find((candidate) => !used.has(candidate))!;
-    const branch = project.branch ? `--branch ${quote(project.branch)} ` : "";
-    const result = await box.run(
-      `set -eu
-. /workspace/.vmbridge/env
-if [ -d ${quote(`${path}/.git`)} ]; then
-  [ "$(git -C ${quote(path)} remote get-url origin)" = ${quote(project.url)} ] || { echo "${path} holds another repository" >&2; exit 3; }
-else
-  rm -rf ${quote(`${path}.cloning`)}
-  GIT_TERMINAL_PROMPT=0 git clone ${branch}-- ${quote(project.url)} ${quote(`${path}.cloning`)}
-  mv ${quote(`${path}.cloning`)} ${quote(path)}
-fi`,
-      { timeoutMs: 10 * 60_000 },
-    );
+    const result = await box.run(`set -eu\n. /workspace/.vmbridge/env\n${cloneProgram(project.url, path, project.branch)}`, { timeoutMs: 10 * 60_000 });
     if (!result.ok) {
       const output = result.stderr.slice(-400);
       if (/not found|could not read|authentication|403|404/i.test(output)) {
@@ -1394,7 +1398,6 @@ fi`,
       }
       throw new Error(`Cloning failed: ${output}`);
     }
-    return path;
   }
 
   private async register(backend: Backend, project: ProjectRow, checkoutPath: string) {

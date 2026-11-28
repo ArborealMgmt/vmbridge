@@ -1,9 +1,9 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { devRelayHeaders, devRelayScript, findWorktreeProgram, fixWorktreeLinks, listWorktreesProgram, readWorktreeState, removeWorktreeProgram, worktreePath, worktreeStateProgram } from "../src/vm/opencode.ts";
-import { quote } from "../src/vm/runtime.ts";
+import { cloneProgram, quote } from "../src/vm/runtime.ts";
 import { openDatabase } from "../src/bun/sqlite.ts";
 import type { OpenCodeWorktrees } from "@vmbridge/contracts";
 import type { Clones } from "../src/gateway/clones.ts";
@@ -118,6 +118,29 @@ describe("finding vmbridge opencode worktrees", () => {
     const names = sh(listWorktreesProgram(checkout)).trim().split("\n").map((line) => line.split("\t")[0]);
     expect(names.sort()).toEqual(["ab12cd34", "ef56ab78"]);
     expect(sh(findWorktreeProgram(checkout, "99999999"))).toBe("");
+  });
+});
+
+describe("cloning a repository onto a VM", () => {
+  test("clones once through a folder of its own, leaving a neighbour named like that folder alone", () => {
+    const dir = mkdtempSync(join(tmpdir(), "vmb-clone-"));
+    try {
+      sh(`git init -q ${dir}/origin && git -C ${dir}/origin -c user.email=t@t -c user.name=t commit -q --allow-empty -m init`);
+      const url = `file://${dir}/origin`;
+      mkdirSync(join(dir, "temp"));
+      // Another repository's checkout, named as the old fixed staging folder was.
+      mkdirSync(join(dir, "app.cloning"));
+      writeFileSync(join(dir, "app.cloning", "work.txt"), "unpushed");
+      const program = cloneProgram(url, `${dir}/app`, null, `${dir}/temp`);
+      sh(program);
+      sh(program);
+      expect(sh(`git -C ${dir}/app remote get-url origin`).trim()).toBe(url);
+      expect(readFileSync(join(dir, "app.cloning", "work.txt"), "utf8")).toBe("unpushed");
+      expect(readdirSync(join(dir, "temp"))).toEqual([]);
+      expect(() => sh(cloneProgram("file:///elsewhere", `${dir}/app`, null, `${dir}/temp`))).toThrow("holds another repository");
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 });
 

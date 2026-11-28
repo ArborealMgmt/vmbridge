@@ -404,7 +404,9 @@ export function Canvas({ overview, traffic, onPair }: { overview: Overview; traf
   const now = useTick(1_000);
   const [selected, setSelected] = useState<string | null>(null);
   const [menuTarget, setMenuTarget] = useState<string | null>(null);
-  const [deleting, setDeleting] = useState<VmInfo | null>(null);
+  const [deletingId, setDeletingId] = useState<string | null>(null);
+  // Looked up on each render, so the warning names a repository that joined the VM while the dialog was open.
+  const deleting = overview.vms.find((entry) => entry.id === deletingId) ?? null;
   const vm = overview.vms.find((entry) => entry.id === selected) ?? null;
   const narrow = useNarrow();
   // The nodes are rebuilt every tick. Without their measured sizes React Flow hides each card until it
@@ -464,7 +466,7 @@ export function Canvas({ overview, traffic, onPair }: { overview: Overview; traf
 
   return (
     <div className="relative h-full">
-      <CanvasMenu overview={overview} target={overview.vms.find((entry) => entry.id === menuTarget) ?? null} onDetails={setSelected} onPair={onPair} onDelete={setDeleting}>
+      <CanvasMenu overview={overview} target={overview.vms.find((entry) => entry.id === menuTarget) ?? null} onDetails={setSelected} onPair={onPair} onDelete={(target) => setDeletingId(target.id)}>
         <Stacked.Provider value={narrow}>
           <ReactFlow
             nodes={nodes}
@@ -501,7 +503,7 @@ export function Canvas({ overview, traffic, onPair }: { overview: Overview; traf
         </Stacked.Provider>
       </CanvasMenu>
       {vm && <VmDetails key={vm.id} vm={vm} overview={overview} now={now} onClose={() => setSelected(null)} />}
-      <AlertDialog open={Boolean(deleting)} onOpenChange={(open) => !open && setDeleting(null)}>
+      <AlertDialog open={Boolean(deleting)} onOpenChange={(open) => !open && setDeletingId(null)}>
         <AlertDialogContent>
           <AlertDialogHeader>
             <AlertDialogTitle>Delete {deleting?.name}?</AlertDialogTitle>
@@ -530,7 +532,13 @@ export function Canvas({ overview, traffic, onPair }: { overview: Overview; traf
 function deleteWarning(projects: ProjectInfo[]) {
   const lost = "Its disk and any work that is not pushed are lost.";
   if (projects.length === 0) return lost;
-  const names = new Intl.ListFormat("en", { type: "conjunction" }).format(projects.map((project) => project.title));
+  // Two repositories with the same name, from different owners, get their owner's name too.
+  const label = (project: ProjectInfo) => {
+    if (projects.filter((other) => other.title === project.title).length < 2) return project.title;
+    const owner = URL.parse(project.url)?.pathname.split("/").filter(Boolean).at(-2);
+    return owner ? `${owner}/${project.title}` : project.title;
+  };
+  const names = new Intl.ListFormat("en", { type: "conjunction" }).format(projects.map(label));
   return `It holds ${names}. ${lost}`;
 }
 
