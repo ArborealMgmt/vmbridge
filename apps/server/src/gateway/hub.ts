@@ -136,6 +136,8 @@ export class Hub extends EventEmitter<HubEvents> {
   private readonly refusedSettings = new Map<string, Set<string>>();
   /** Each VM's latest T3 settings send, which the next waits for. */
   private readonly settingsSends = new Map<string, Promise<void>>();
+  /** VMs whose latest T3 settings send failed, which the next sends to again whatever they report. */
+  private readonly unsureSettings = new Set<string>();
   private readonly projectionRefreshes = new Map<string, ReturnType<typeof setTimeout>>();
   /** The most saving a VM's changed threads may add to putting it to sleep. What is not saved by then keeps its last copy. */
   sleepSaveMs = 15_000;
@@ -670,15 +672,19 @@ export class Hub extends EventEmitter<HubEvents> {
 
   private async sendFleetSettings(vmId: string, backend: Backend) {
     const saved = this.settings.get("t3Settings");
-    if (Object.keys(saved).length === 0 || hasSettings(this.configs.get(vmId)?.settings, saved)) return;
+    if (Object.keys(saved).length === 0) return;
+    // After a send failed, as one that timed out may still have changed the VM, its settings are not known.
+    if (!this.unsureSettings.has(vmId) && hasSettings(this.configs.get(vmId)?.settings, saved)) return;
     try {
       const settings = await backend.call<Wire>("server.updateSettings", { patch: saved }, 15_000);
+      this.unsureSettings.delete(vmId);
       const config = this.configs.get(vmId);
       if (config && settings && typeof settings === "object") {
         config.settings = settings;
         this.store.saveSnapshot(vmId, "config", config);
       }
     } catch (error) {
+      this.unsureSettings.add(vmId);
       console.warn(`[hub] could not set T3 settings on VM ${vmId}: ${message(error)}`);
     }
   }

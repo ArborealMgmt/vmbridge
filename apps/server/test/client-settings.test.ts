@@ -202,6 +202,27 @@ describe("T3 settings", () => {
     hub.close();
   });
 
+  test("after a send fails, the next change is sent even if the VM seems to have it", async () => {
+    const vm1 = settingsVm();
+    const { hub, value } = setup({ vm1: vm1.backend });
+    await hub.fleet.onConnect("vm1", vm1.backend);
+    // The call times out. A VM may still apply a change it did not answer, so VM Bridge can't know what it holds.
+    vm1.vm.held = Promise.reject(new Error("timed out"));
+    vm1.vm.held.catch(() => {});
+    await value("server.updateSettings", { patch: { branchNamePrefix: "me/" } });
+    await settle();
+    vm1.vm.held = undefined;
+    // What VM Bridge last heard from the VM matches this change, but it is sent all the same.
+    await value("server.updateSettings", { patch: { branchNamePrefix: "t3/" } });
+    await settle();
+    expect(vm1.updates).toEqual([{ branchNamePrefix: "me/" }, { branchNamePrefix: "t3/" }]);
+    // Once a send gets through, an unchanged setting is not sent again.
+    await value("server.updateSettings", { patch: { branchNamePrefix: "t3/" } });
+    await settle();
+    expect(vm1.updates).toHaveLength(2);
+    hub.close();
+  });
+
   test("a change made while an earlier one is still on its way to a VM reaches it", async () => {
     const vm1 = settingsVm();
     const { hub, value } = setup({ vm1: vm1.backend });
