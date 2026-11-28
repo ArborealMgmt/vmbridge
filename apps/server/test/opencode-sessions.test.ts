@@ -76,10 +76,10 @@ describe("OpenCode sessions of a VM", () => {
     const anthropic = { id: "anthropic", name: "Anthropic" };
     expect(shown).toEqual([
       // The generated opencode/<name> branch says nothing, so it is left out.
-      { id: "ses_work", title: "Fix login", projectId: "p1", repository: "acme", branch: null, provider: anthropic, model: "Claude Opus 5.5", activity: { state: "working", since: 1000 }, updatedAt: 300, resumeCommand: "vb opencode resume abcd1234" },
+      { id: "ses_work", title: "Fix login", projectId: "p1", repository: "acme", branch: null, provider: anthropic, model: "Claude Opus 5.5", activity: { state: "working", since: 1000 }, updatedAt: 300 },
       // A provider the catalog names, with a model it lacks: the id is cleaned up.
-      { id: "ses_idle", title: "Docs", projectId: "p1", repository: "acme", branch: "fix/docs", provider: { id: "newco", name: "NewCo AI" }, model: "Mystery 9", activity: { state: "done", since: 200 }, updatedAt: 200, resumeCommand: "vb opencode resume wxyz5678" },
-      { id: "ses_root", title: "Untitled", projectId: "p1", repository: "acme", branch: null, provider: null, model: null, activity: { state: "idle", since: null }, updatedAt: 100, resumeCommand: null },
+      { id: "ses_idle", title: "Docs", projectId: "p1", repository: "acme", branch: "fix/docs", provider: { id: "newco", name: "NewCo AI" }, model: "Mystery 9", activity: { state: "done", since: 200 }, updatedAt: 200 },
+      { id: "ses_root", title: "Untitled", projectId: "p1", repository: "acme", branch: null, provider: null, model: null, activity: { state: "idle", since: null }, updatedAt: 100 },
     ]);
     expect(asked.sort()).toEqual(["/api/integration", "/api/model", "/api/session/active", "/api/session?archived=false&limit=50"]);
 

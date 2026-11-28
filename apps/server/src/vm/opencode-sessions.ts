@@ -155,7 +155,6 @@ export function describeOpenCodeSessions(sessions: readonly OpenCodeSession[], v
             ? { state: "done", since: session.updatedAt }
             : { state: "idle", since: null },
         updatedAt: session.updatedAt,
-        resumeCommand: worktree ? `vb opencode resume ${worktree.name}` : null,
       });
       break;
     }
