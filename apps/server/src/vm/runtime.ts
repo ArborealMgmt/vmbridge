@@ -13,6 +13,21 @@ export const checkoutRoot = "/workspace";
 
 export const quote = (value: string) => `'${value.replaceAll("'", `'\\''`)}'`;
 
+/**
+ * Clones `url` into `path`, unless `path` holds it already, through a folder of its own under `temp` that no other
+ * checkout can be, so nothing but `path` is ever touched. Exits 3 when `path` holds another repository.
+ */
+export function cloneProgram(url: string, path: string, branch: string | null, temp = root) {
+  return `if [ -d ${quote(`${path}/.git`)} ]; then
+  [ "$(git -C ${quote(path)} remote get-url origin)" = ${quote(url)} ] || { echo ${quote(`${path} holds another repository`)} >&2; exit 3; }
+else
+  staging="$(mktemp -d ${quote(temp)}/clone.XXXXXX)"
+  trap 'rm -rf "$staging"' EXIT
+  GIT_TERMINAL_PROMPT=0 git clone ${branch ? `--branch ${quote(branch)} ` : ""}-- ${quote(url)} "$staging/repository"
+  mv "$staging/repository" ${quote(path)}
+fi`;
+}
+
 const codexAuthPath = `${root}/codex/auth.json`;
 
 const gitConfigPath = `${root}/gitconfig`;

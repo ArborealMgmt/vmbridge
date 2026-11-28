@@ -590,6 +590,15 @@ describe("placing new threads", () => {
     expect(store.project("p2")?.vms[0]?.checkoutPath).toBe("/workspace/other-app");
   });
 
+  test("two repositories with the same name placed at once on one VM get different folders", async () => {
+    const { primary, fleet, store } = await placed();
+    store.insertProject({ id: "p2", url: "https://github.com/acme/web.git", branch: null, title: "web", createdAt: 0 });
+    store.insertProject({ id: "p3", url: "https://github.com/other/web.git", branch: null, title: "web", createdAt: 0 });
+    expect(await Promise.all([fleet.place("p2"), fleet.place("p3")])).toEqual([primary, primary]);
+    const folders = ["p2", "p3"].map((id) => store.project(id)?.vms[0]?.checkoutPath);
+    expect(folders.toSorted()).toEqual(["/workspace/other-web", "/workspace/web"]);
+  });
+
   test("with the budget spent, a full project gets no new VM: the thread goes to its awake VM with the busy notice", async () => {
     const { primary, turns, fleet, store, events, placeThread } = await placed();
     turns.set(primary, 4);
