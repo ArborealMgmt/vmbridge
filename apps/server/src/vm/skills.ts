@@ -42,7 +42,7 @@ export function skillsFingerprint(skills: { name: string; hash: string }[], inst
 }
 
 /**
- * Runs on the VM with the folder VM Bridge keeps its files in. Applies `skills-incoming.json`: writes each skill
+ * Runs on the VM with the folder VM Bridge keeps its files in and the incoming file VM Bridge sent. Applies it: writes each skill
  * that came with files into `skills/<name>` (replacing the old copy whole, so deleted files go too), deletes the
  * skills the last manifest listed that are no longer wanted, and links every wanted skill into the folders Claude
  * Code and Codex read personal skills from. It only ever removes links that point into `skills/`, so skills a user
@@ -52,15 +52,15 @@ export function skillsFingerprint(skills: { name: string; hash: string }[], inst
  * VM Bridge only writes a file that is missing or still exactly what it last wrote there (or already what it wants).
  * Anything else was put there another way, or edited on the VM, so it is left alone and VM Bridge stops managing it.
  */
-export const applyScript = `import { createHash } from "node:crypto";
-import { lstatSync, mkdirSync, readFileSync, readdirSync, readlinkSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+export const applyScript = `import { createHash, randomUUID } from "node:crypto";
+import { lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, readlinkSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
 
 const root = process.argv[2];
 const store = join(root, "skills");
 const manifestPath = join(root, "skills.json");
-const incomingPath = join(root, "skills-incoming.json");
+const incomingPath = process.argv[3];
 const agentDirs = [join(process.env.CLAUDE_CONFIG_DIR || join(homedir(), ".claude"), "skills"), join(homedir(), ".agents", "skills")];
 const instructionPaths = {
   claude: join(process.env.CLAUDE_CONFIG_DIR || join(homedir(), ".claude"), "CLAUDE.md"),
@@ -76,8 +76,8 @@ mkdirSync(store, { recursive: true });
 
 for (const skill of incoming.skills) {
   if (!skill.files) continue;
-  const staging = join(store, "." + skill.name + ".new");
-  rmSync(staging, { recursive: true, force: true });
+  // A new name each time, as for \`put\` in runtime.ts.
+  const staging = mkdtempSync(join(store, "." + skill.name + "-"));
   for (const file of skill.files) {
     const target = resolve(staging, file.path);
     if (!target.startsWith(staging + "/")) throw new Error("Unsafe path in " + skill.name + ": " + file.path);
@@ -114,8 +114,9 @@ for (const [agent, path] of Object.entries(instructionPaths)) {
   if (current !== null && !ours) continue;
   if (wanted) {
     mkdirSync(dirname(path), { recursive: true });
-    writeFileSync(path + ".vmbridge-new", wanted.text, { mode: 0o600 });
-    renameSync(path + ".vmbridge-new", path);
+    const temp = path + ".vmbridge-" + randomUUID();
+    writeFileSync(temp, wanted.text, { mode: 0o600 });
+    renameSync(temp, path);
     managed[agent] = wanted.hash;
   } else if (ours) rmSync(path);
 }
@@ -142,10 +143,12 @@ export async function syncSkills(box: Box, state: SkillsState, files: (name: str
   }
   if (manifest?.fingerprint === state.fingerprint) return false;
   const skills = state.skills.map((skill) => (manifest?.skills[skill.name] === skill.hash ? skill : { ...skill, files: files(skill.name) }));
+  // A new name each time, as for `put` in runtime.ts.
+  const incoming = `${root}/skills-incoming-${crypto.randomUUID()}.json`;
   await box.files.write(
-    { [`${root}/skills.mjs`]: applyScript, [`${root}/skills-incoming.json`]: JSON.stringify({ fingerprint: state.fingerprint, skills, instructions: state.instructions }) },
+    { [`${root}/skills.mjs`]: applyScript, [incoming]: JSON.stringify({ fingerprint: state.fingerprint, skills, instructions: state.instructions }) },
     { mode: 0o600 },
   );
-  await check(box, `. ${root}/env && node ${root}/skills.mjs ${root}`, "Syncing skills");
+  await check(box, `. ${root}/env && node ${root}/skills.mjs ${root} ${incoming}`, "Syncing skills");
   return true;
 }

@@ -211,13 +211,14 @@ ghversion=2.105.0
 install_gh() {
   local gharch
   case "$(uname -m)" in x86_64) gharch=amd64 ;; aarch64|arm64) gharch=arm64 ;; *) return 1 ;; esac
-  rm -rf "$root/gh.new" && mkdir -p "$root/gh.new" &&
-    fetch "https://github.com/cli/cli/releases/download/v$ghversion/gh_\${ghversion}_linux_$gharch.tar.gz" | tar -xz -C "$root/gh.new" --strip-components=1 &&
-    rm -rf "$root/gh" && mv "$root/gh.new" "$root/gh"
+  # A new name each time, as for \`put\`.
+  ghnew="$(mktemp -d "$root/gh.XXXXXX")" &&
+    fetch "https://github.com/cli/cli/releases/download/v$ghversion/gh_\${ghversion}_linux_$gharch.tar.gz" | tar -xz -C "$ghnew" --strip-components=1 &&
+    rm -rf "$root/gh" && mv "$ghnew" "$root/gh"
 }
 # Beside the npm install below.
 if ! "$root/gh/bin/gh" --version 2>/dev/null | grep -Fq "version $ghversion "; then
-  { install_gh || { rm -rf "$root/gh.new"; echo "Could not install the GitHub CLI $ghversion. Setup goes on without it." >&2; }; } &
+  { install_gh || { rm -rf "\${ghnew:-}"; echo "Could not install the GitHub CLI $ghversion. Setup goes on without it." >&2; }; } &
   gh_pid=$!
 fi
 mkdir -p "$root/gh-config"
@@ -306,8 +307,9 @@ if (opencode !== undefined && !isObject(opencode)) process.exit(0);
 if (typeof opencode?.enabled === "boolean" || typeof opencode?.config?.enabled === "boolean") process.exit(0);
 settings.providerInstances = { ...instances, opencode: { driver: "opencode", ...opencode, enabled: true } };
 fs.mkdirSync(require("path").dirname(path), { recursive: true });
-fs.writeFileSync(path + ".vmbridge-new", JSON.stringify(settings, null, 2) + "\\n");
-fs.renameSync(path + ".vmbridge-new", path);`;
+const temp = path + ".vmbridge-" + require("crypto").randomUUID();
+fs.writeFileSync(temp, JSON.stringify(settings, null, 2) + "\\n");
+fs.renameSync(temp, path);`;
 
 /** Exits 0 when the first Codex auth.json was refreshed later than the second. */
 const newerScript = `const at=(p)=>Date.parse(JSON.parse(require("fs").readFileSync(p,"utf8")).last_refresh);process.exit(at(process.argv[1])>at(process.argv[2])?0:1)`;
@@ -344,8 +346,12 @@ export function credentialsFingerprint(credentials: VmCredentials, encryption: E
 /** Installs the OpenCode CLI unless the VM has it. Its output goes to stderr, as stdout is for reports. */
 const installOpenCode = `command -v opencode >/dev/null || npm install -g --prefix ${root}/npm --no-audit --no-fund --loglevel=error opencode-ai >&2`;
 
-/** Writes a file atomically, creating its folder, from base64 on stdin. */
-export const put = `put() { mkdir -p "\${1%/*}" && base64 -d > "$1.vmbridge-new" && mv -f "$1.vmbridge-new" "$1"; }`;
+/**
+ * Writes a file atomically, creating its folder, from base64 on stdin. Its temporary file gets a new name every time:
+ * while Boat restores a VM's disk after resuming it on another machine, a file made under a name that the disk's last
+ * snapshot recorded as deleted can vanish, which a name reused on every wake always is.
+ */
+export const put = `put() { local temp; mkdir -p "\${1%/*}" && temp="$(mktemp "$1.vmbridge-XXXXXX")" && { base64 -d > "$temp" && mv -f "$temp" "$1" || { rm -f "$temp"; return 1; }; }; }`;
 
 /**
  * Shell lines writing each file with `put`. The content goes as base64 in a quoted heredoc, so it never reaches a
@@ -433,7 +439,8 @@ export interface PreparedVm {
 export async function prepareVm(box: Box, t3Version: string, credentials: VmCredentials, fingerprint: string): Promise<PreparedVm> {
   const { files, removed } = signIns(credentials, fingerprint);
   const stamp = setupStamp(t3Version);
-  const incoming = `${codexAuthPath}.incoming`;
+  // A new name each time, as for `put`.
+  const incoming = `${codexAuthPath}.incoming-${crypto.randomUUID()}`;
   const tools: ScreenTools | undefined = credentials.screen && { screenId: box.id, kubi: Boolean(credentials.screen.kubiKey) };
   const lines = [
     "umask 077",

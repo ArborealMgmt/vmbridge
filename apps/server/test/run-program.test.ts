@@ -1,7 +1,9 @@
 import { expect, test } from "bun:test";
-import { chmodSync, existsSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import type { Box } from "../src/providers/index.ts";
-import { runProgram } from "../src/vm/runtime.ts";
+import { put, runProgram, writes } from "../src/vm/runtime.ts";
 
 test("on Daytona a program goes up as a private file, never in a command line, and is gone once it runs", async () => {
   const commands: string[] = [];
@@ -27,4 +29,27 @@ test("on Daytona a program goes up as a private file, never in a command line, a
   expect(await runProgram(box, "secret=sk_very_secret\necho ${#secret}", "Test")).toBe("14\n");
   expect(commands.join("\n")).not.toContain("sk_very_secret");
   expect(existsSync(written[0]!)).toBe(false);
+});
+
+// Boat restoring a VM's disk after a resume on another machine can lose a file made under a name its last snapshot
+// recorded as deleted, which a temporary name reused on every wake always is.
+test("put writes through a temporary file with a new name every time, and leaves none behind", () => {
+  const dir = mkdtempSync(join(tmpdir(), "vmbridge-put-"));
+  try {
+    const file = join(dir, "env");
+    const renames = join(dir, "..", `${dir.split("/").at(-1)}.renames`);
+    const program = (text: string) => [put, `mv() { echo "$2" >> ${renames}; command mv "$@"; }`, writes({ [file]: text })].join("\n");
+    for (const text of ["first", "second"]) expect(Bun.spawnSync(["bash", "-c", program(text)]).exitCode).toBe(0);
+    expect(readFileSync(file, "utf8")).toBe("second");
+    const temps = readFileSync(renames, "utf8").trim().split("\n");
+    expect(temps).toHaveLength(2);
+    expect(temps[0]).not.toBe(temps[1]);
+    rmSync(renames);
+
+    // A write that fails takes its temporary file with it.
+    expect(Bun.spawnSync(["bash", "-c", `${put}\nbase64() { return 1; }\nput ${file} < /dev/null`]).exitCode).not.toBe(0);
+    expect(readdirSync(dir)).toEqual(["env"]);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 });

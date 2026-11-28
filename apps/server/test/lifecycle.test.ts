@@ -145,10 +145,10 @@ function setup(skillRoots?: string[]) {
     }
     Object.assign(files, programFiles(program));
     for (const [, paths] of program.matchAll(/^rm -f (.+)$/gm)) for (const path of paths!.split(" ")) delete files[path];
-    const incoming = "/workspace/.vmbridge/codex/auth.json.incoming";
-    if (files[incoming] !== undefined) {
-      files["/workspace/.vmbridge/codex/auth.json"] = files[incoming];
-      delete files[incoming];
+    const incoming = Object.entries(files).find(([path]) => path.startsWith("/workspace/.vmbridge/codex/auth.json.incoming-"));
+    if (incoming) {
+      files["/workspace/.vmbridge/codex/auth.json"] = incoming[1];
+      delete files[incoming[0]];
     }
     if (!program.includes("setup.sh")) return ok();
     const report = [
@@ -169,7 +169,7 @@ function setup(skillRoots?: string[]) {
       if (command.includes("/api/session/active")) return ok(opencode.answer ?? (opencode.busy ? "busy" : "idle"));
       // As skills.mjs does, minus the files.
       if (command.includes("skills.mjs")) {
-        const incoming = JSON.parse(files["/workspace/.vmbridge/skills-incoming.json"]!) as {
+        const incoming = JSON.parse(files[command.split(" ").at(-1)!]!) as {
           fingerprint: string;
           skills: { name: string; hash: string }[];
           instructions: { agent: string; text: string }[];
