@@ -150,17 +150,19 @@ describe("VM setup", () => {
   });
 
   test("installs only what is missing in one npm run, then skips setup until the T3 version changes", async () => {
+    // OpenCode's CLI installs in the background, and may or may not have started by the time the log is read.
+    const installs = () => log("npm.log").filter((line) => !line.includes("@opencode/cli@"));
     await prepareVm(box, "1.0.0", {}, "fingerprint");
-    expect(log("npm.log")).toEqual([expect.stringMatching(/ t3@1\.0\.0 @anthropic-ai\/claude-code$/)]);
+    expect(installs()).toEqual([expect.stringMatching(/ t3@1\.0\.0 @anthropic-ai\/claude-code$/)]);
     expect(readFileSync(vmFile("setup-stamp"), "utf8")).toBe(setupStamp("1.0.0"));
 
     await prepareVm(box, "1.0.0", {}, "fingerprint");
-    expect(log("npm.log")).toHaveLength(1);
+    expect(installs()).toHaveLength(1);
     expect(log("curl.log")).toHaveLength(1);
 
     await prepareVm(box, "1.0.1", {}, "fingerprint");
-    expect(log("npm.log")).toHaveLength(2);
-    expect(log("npm.log")[1]).toContain(" t3@1.0.1 ");
+    expect(installs()).toHaveLength(2);
+    expect(installs()[1]).toContain(" t3@1.0.1 ");
     expect(readFileSync(vmFile("setup-stamp"), "utf8")).toBe(setupStamp("1.0.1"));
   });
 
