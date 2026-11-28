@@ -299,7 +299,8 @@ describe("VM sign-ins", () => {
     expect(env).toContain("export CLAUDE_CONFIG_DIR='/workspace/.vmbridge/claude'");
     expect(env).not.toContain("OPENCODE_API_KEY=");
     // Moved into place in the VM unless Codex there refreshed it later.
-    expect(written["/workspace/.vmbridge/codex/auth.json.incoming"]).toBe("{}");
+    const incoming = Object.keys(written).filter((path) => path.startsWith("/workspace/.vmbridge/codex/auth.json.incoming-"));
+    expect(incoming.map((path) => written[path])).toEqual(["{}"]);
     expect(commands).toEqual(["bash -s"]);
     // Without a GitHub token, the provider's GitHub helpers are still switched off.
     expect(written["/workspace/.vmbridge/gitconfig"]).toBe('[credential "https://github.com"]\n\thelper =\n');

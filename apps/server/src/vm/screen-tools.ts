@@ -109,8 +109,10 @@ const servers = { ...config.mcpServers };
 for (const [name, server] of Object.entries(drop)) if (JSON.stringify(servers[name]) === JSON.stringify(server)) delete servers[name];
 const next = { ...config, mcpServers: { ...servers, ...set } };
 if (JSON.stringify(next) === JSON.stringify(config)) process.exit(0);
-fs.writeFileSync(path + ".vmbridge-new", JSON.stringify(next, null, 2) + "\\n");
-fs.renameSync(path + ".vmbridge-new", path);`;
+// A new name each time, as for \`put\`.
+const temp = path + ".vmbridge-" + require("crypto").randomUUID();
+fs.writeFileSync(temp, JSON.stringify(next, null, 2) + "\\n");
+fs.renameSync(temp, path);`;
 
 /**
  * The desktop server: MCP over stdio, newline-delimited JSON-RPC, with no dependencies. Coordinates are pixels of the

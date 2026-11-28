@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { Box } from "../src/providers/index.ts";
@@ -131,7 +131,7 @@ describe("VM setup", () => {
     await prepareVm(box, "1.0.0", {}, "fingerprint");
     expect(runs.at(-1)!.stderr).toContain("Could not install the GitHub CLI");
     expect(existsSync(vmFile("gh"))).toBe(false);
-    expect(existsSync(vmFile("gh.new"))).toBe(false);
+    expect(readdirSync(vmFile("")).filter((name) => name.startsWith("gh."))).toEqual([]);
     expect(log("curl.log").filter((url) => url.includes("api.github.com"))).toEqual([]);
   });
 
@@ -227,6 +227,6 @@ describe("VM setup", () => {
     const replaced = await prepareVm(box, "1.0.0", { codexAuthJson: auth("2026-01-03T00:00:00Z") }, "fingerprint");
     expect(replaced.codexAuth).toBeNull();
     expect(readFileSync(vmFile("codex/auth.json"), "utf8")).toBe(auth("2026-01-03T00:00:00Z"));
-    expect(existsSync(vmFile("codex/auth.json.incoming"))).toBe(false);
+    expect(readdirSync(vmFile("codex"))).toEqual(["auth.json"]);
   });
 });

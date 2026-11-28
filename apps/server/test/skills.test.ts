@@ -29,8 +29,9 @@ function vm() {
   const apply = (skills: { name: string; files?: SkillFile[] }[], instructions: Partial<Record<InstructionsState[number]["agent"], string>> = {}) => {
     const withHashes = skills.map((skill) => ({ ...skill, hash: skillHash(skill.files ?? []) }));
     const files = Object.entries(instructions).map(([agent, text]) => ({ agent, text, hash: instructionHash(text) }));
-    writeFileSync(join(root, "skills-incoming.json"), JSON.stringify({ fingerprint: crypto.randomUUID(), skills: withHashes, instructions: files }));
-    const result = Bun.spawnSync(["bun", join(root, "skills.mjs"), root], { env });
+    const incoming = join(root, `skills-incoming-${crypto.randomUUID()}.json`);
+    writeFileSync(incoming, JSON.stringify({ fingerprint: crypto.randomUUID(), skills: withHashes, instructions: files }));
+    const result = Bun.spawnSync(["bun", join(root, "skills.mjs"), root, incoming], { env });
     if (result.exitCode !== 0) throw new Error(result.stderr.toString());
   };
   /** The VM as `syncSkills` sees it: VM Bridge's folder is `root`, and commands run the script with Bun. */
@@ -42,8 +43,8 @@ function vm() {
         for (const [path, text] of Object.entries(files)) writeFileSync(local(path), text);
       },
     },
-    run: async () => {
-      const result = Bun.spawnSync(["bun", join(root, "skills.mjs"), root], { env });
+    run: async (command: string) => {
+      const result = Bun.spawnSync(["bun", join(root, "skills.mjs"), root, local(command.split(" ").at(-1)!)], { env });
       return { ok: result.exitCode === 0, exitCode: result.exitCode, stdout: result.stdout.toString(), output: result.stderr.toString() };
     },
   } as unknown as Box;
