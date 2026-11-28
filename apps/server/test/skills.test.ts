@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readlinkSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, readlinkSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { openDatabase } from "../src/bun/sqlite.ts";
@@ -44,6 +44,10 @@ function vm() {
       },
     },
     run: async (command: string) => {
+      if (command.startsWith("rm -f ")) {
+        for (const path of command.slice(6).split(" ")) rmSync(local(path), { force: true });
+        return { ok: true, exitCode: 0, stdout: "", output: "" };
+      }
       const result = Bun.spawnSync(["bun", join(root, "skills.mjs"), root, local(command.split(" ").at(-1)!)], { env });
       return { ok: result.exitCode === 0, exitCode: result.exitCode, stdout: result.stdout.toString(), output: result.stderr.toString() };
     },
@@ -97,8 +101,18 @@ describe("the skills script on a VM", () => {
 
   test("refuses a file outside the skill's folder", () => {
     const { root, apply } = vm();
-    expect(() => apply([{ name: "evil", files: [file("../../escape", "x")] }])).toThrow("Unsafe path");
+    expect(() => apply([{ name: "evil", files: [file("SKILL.md", "x"), file("../../escape", "x")] }])).toThrow("Unsafe path");
     expect(existsSync(join(root, "escape"))).toBe(false);
+    // Its staging folder goes too, as each try makes a new one.
+    expect(readdirSync(join(root, "skills"))).toEqual([]);
+  });
+
+  test("a sync that fails leaves no incoming bundle behind", async () => {
+    const { root, box } = vm();
+    const evil = [file("../../escape", "x")];
+    const state = { fingerprint: "f1", skills: [{ name: "evil", hash: skillHash(evil) }], instructions: [] };
+    await expect(syncSkills(box, state, () => evil)).rejects.toThrow("Unsafe path");
+    expect(readdirSync(root).filter((name) => name.startsWith("skills-incoming"))).toEqual([]);
   });
 });
 
