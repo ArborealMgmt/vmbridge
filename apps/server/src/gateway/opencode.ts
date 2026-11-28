@@ -79,6 +79,11 @@ const blocked = (path: string) => path === "/api/pair" || path.startsWith("/api/
 /** VM Bridge answers this itself, at a worktree's address, for `vmbridge opencode`'s sidebar. */
 const statusPath = "/vmbridge/status";
 /**
+ * How long a status request that names the VM state the sidebar shows waits for it to change. Under the 100 seconds
+ * an OpenCode request may take, and Cloudflare's tunnel allows.
+ */
+const statusHoldMs = 45_000;
+/**
  * A port on a worktree's VM, at the worktree's address, and the path to ask there. VM Bridge relays it through the
  * provider's preview of that port, holding the preview's credentials, so the sidebar can open a dev server here.
  */
@@ -417,7 +422,10 @@ export class OpenCodeGateway {
       return unauthorized(request);
     }
     if (signedIn && request.method === "GET" && pathname === statusPath) {
-      return target.worktree ? await this.worktreeStatus(project.id, project.url, target.worktree) : notFound();
+      if (!target.worktree) return notFound();
+      const shown = url.searchParams.get("vm");
+      if (shown !== null) await this.vmChange(target.worktree.vmId, shown, request.signal);
+      return await this.worktreeStatus(project.id, project.url, target.worktree);
     }
     const devPort = signedIn ? devPortPath.exec(target.path) : null;
     if (devPort) {
@@ -561,6 +569,26 @@ export class OpenCodeGateway {
         "x-accel-buffering": "no",
         ...(origin ? { "access-control-allow-origin": origin, vary: "Origin" } : {}),
       },
+    });
+  }
+
+  /** Resolves once the VM's state is no longer `shown`, after `statusHoldMs` or when the request ends. */
+  private vmChange(vmId: string, shown: string, signal: AbortSignal) {
+    const changed = () => (this.store.vm(vmId)?.state ?? "") !== shown;
+    if (changed() || signal.aborted) return Promise.resolve();
+    return new Promise<void>((resolve) => {
+      const check = () => {
+        if (changed()) done();
+      };
+      const done = () => {
+        clearTimeout(timer);
+        this.fleet.off("changed", check);
+        signal.removeEventListener("abort", done);
+        resolve();
+      };
+      const timer = setTimeout(done, statusHoldMs);
+      this.fleet.on("changed", check);
+      signal.addEventListener("abort", done);
     });
   }
 

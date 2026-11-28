@@ -18,9 +18,10 @@ export interface SidebarOptions {
 
 /**
  * The plugin, written out for OpenCode to load. What it shows comes from VM Bridge, asked with the password the app
- * already signs in with: at the start, when the session's state changes and every minute, so a switch an agent made, a
- * pull request opened later and a VM that fell asleep show up. Without the options `vmbridge opencode` passes it draws
- * nothing. It is JavaScript in a string, with no backticks or interpolation, so it is written out as it reads here.
+ * already signs in with. One request is always waiting there, answered the moment the VM's state changes (or after 45
+ * seconds), so a wake shows as it starts and ends, and a switch an agent made or a pull request opened later show up
+ * too. Each change of the session's state asks again. Without the options `vmbridge opencode` passes it draws nothing.
+ * It is JavaScript in a string, with no backticks or interpolation, so it is written out as it reads here.
  */
 const plugin = `import { Plugin } from "@opencode/plugin/tui"
 import { createEffect, createMemo, createSignal, For, on, onCleanup, Show } from "solid-js"
@@ -55,7 +56,16 @@ function syncText(sync) {
   return sync.ahead + " ahead, " + sync.behind + " behind " + sync.base
 }
 
-const vmNote = { sleeping: "Asleep, a prompt wakes it", starting: "Waking up", provisioning: "Waking up" }
+const vmLine = {
+  ready: { text: "Running", kind: "success" },
+  busy: { text: "Running", kind: "success" },
+  sleeping: { text: "Asleep, a prompt wakes it", kind: "warning" },
+  starting: { text: "Waking up", kind: "warning" },
+  provisioning: { text: "Starting up", kind: "warning" },
+}
+
+/** The bridge in VM Bridge's logo, drawn in Braille dots. */
+const logo = ["⠀⣠⢶⠋⣿⠙⡶⣄⠀", "⠉⢹⡏⠉⠉⠉⢹⡏⠉"]
 
 /**
  * Dev servers on the VM, each served on this computer through VM Bridge, which holds the provider's credentials for
@@ -150,27 +160,36 @@ function Section(props) {
   const branch = () => status()?.branch ?? openCodeBranch()
   const pullRequest = () => status()?.pullRequest ?? null
   const base = options.status.slice(0, -"/vmbridge/status".length)
-  let timer
-  const look = async () => {
-    try {
-      const response = await fetch(options.status, { headers: { authorization: "Basic " + token }, signal: AbortSignal.timeout(40_000) })
-      if (response.ok) {
-        const answer = await response.json()
-        setStatus(answer)
-        forward(base, answer.ports ?? [])
-      }
-    } catch {}
-    clearTimeout(timer)
-    // A waking VM is worth another look soon. Otherwise the minute's look catches what turns did not.
-    timer = setTimeout(() => void look(), vmNote[status()?.vm] === "Waking up" ? 5_000 : 60_000)
+  const ending = new AbortController()
+  onCleanup(() => ending.abort())
+  /** Asks VM Bridge, which waits to answer while the VM is still in the state given as shown. */
+  const ask = async (shown) => {
+    const url = new URL(options.status)
+    if (shown !== undefined) url.searchParams.set("vm", shown)
+    const signal = AbortSignal.any([ending.signal, AbortSignal.timeout(shown === undefined ? 40_000 : 90_000)])
+    const response = await fetch(url, { headers: { authorization: "Basic " + token }, signal })
+    if (!response.ok) throw new Error("VM Bridge answered " + response.status)
+    const answer = await response.json()
+    setStatus(answer)
+    forward(base, answer.ports ?? [])
+    return answer
   }
-  // An agent switches branches and starts dev servers during a turn, and a prompt wakes a sleeping VM, so each change
-  // of the session's state is worth a look, as is a branch change OpenCode noticed. This also looks once at the start.
+  const look = () => ask().catch(() => {})
+  void (async () => {
+    while (!ending.signal.aborted) {
+      const shown = status()?.vm ?? ""
+      const asked = Date.now()
+      const answer = await ask(shown).catch(() => null)
+      // A failed ask, or a VM Bridge too old to wait, would otherwise ask again at once.
+      if (!answer || (answer.vm === shown && Date.now() - asked < 10_000)) await Bun.sleep(answer ? 60_000 : 5_000)
+    }
+  })()
+  // An agent switches branches and starts dev servers during a turn, so each change of the session's state is worth a
+  // look, as is a branch change OpenCode noticed.
   createEffect(on(sessionStatus, (now, before) => {
     if (before !== undefined && now !== before) void look()
   }))
-  createEffect(on(openCodeBranch, () => void look()))
-  onCleanup(() => clearTimeout(timer))
+  createEffect(on(openCodeBranch, () => void look(), { defer: true }))
 
   const reviewParts = () => {
     const pull = pullRequest()
@@ -178,8 +197,17 @@ function Section(props) {
   }
 
   return (
-    <box>
-      <text fg={theme.text.base}><b>VM Bridge</b></text>
+    <box gap={1}>
+      <box flexShrink={0} flexDirection="row" gap={1}>
+        <box flexShrink={0}>
+          <For each={logo}>{(row) => <text fg={theme.text.base}>{row}</text>}</For>
+        </box>
+        <box flexDirection="column" justifyContent="center">
+          <text fg={theme.text.base}><b>VM Bridge</b></text>
+          <text fg={theme.text.muted}>Cloud VMs for your agents</text>
+        </box>
+      </box>
+      <box>
       {options.repositoryUrl
         ? <Link theme={theme} url={options.repositoryUrl}>{options.repository}</Link>
         : <text fg={theme.text.muted}>{options.repository}</text>}
@@ -202,12 +230,13 @@ function Section(props) {
         </Show>
       </Show>
       <text fg={theme.text.muted}>{options.vm}</text>
-      <Show when={vmNote[status()?.vm]}>
-        <text fg={theme.text.feedback.warning.base}>{vmNote[status()?.vm]}</text>
+      <Show when={vmLine[status()?.vm]}>
+        <text fg={feedback(theme, vmLine[status().vm].kind)}>{vmLine[status().vm].text}</text>
       </Show>
       <For each={(status()?.ports ?? []).filter((port) => served()[port])}>
         {(port) => <Link theme={theme} url={"http://localhost:" + served()[port]}>localhost:{served()[port]}</Link>}
       </For>
+      </box>
     </box>
   )
 }
