@@ -223,17 +223,20 @@ exec ${openCodeCli} serve --hostname 0.0.0.0 --port ${opencodePort}
 
 /**
  * Asks the server on the VM itself, so it needs no preview: prints busy or idle, refused when it has another password,
- * old when it is not OpenCode 2, down when nothing listens, or unknown when a request failed another way, such as
- * timing out.
+ * old when it answers but is not OpenCode 2, down when nothing listens, or unknown when a request failed another way,
+ * such as timing out or a server error. Only old makes OpenCode's start replace the server, so a 2.x server that fails
+ * to answer once must not read as old: its agents may be running.
  */
 const probeScript = `const auth="Basic "+Buffer.from("opencode:"+require("fs").readFileSync(process.argv[1],"utf8")).toString("base64");
 const ask=(path)=>fetch("http://127.0.0.1:${opencodePort}"+path,{headers:{authorization:auth},signal:AbortSignal.timeout(10000)});
-const json=(r)=>r.json().catch(()=>null);
+const json=(r)=>r.json().catch((e)=>e instanceof SyntaxError?null:undefined);
 (async()=>{
 let r;
 try{r=await ask("/api/info")}catch(e){return e?.cause?.code==="ECONNREFUSED"?"down":"unknown"}
 if(r.status===401)return "refused";
+if(r.status>=500)return "unknown";
 const info=await json(r);
+if(info===undefined)return "unknown";
 if(!String(info?.version).startsWith("2."))return "old";
 try{r=await ask("/api/session/active")}catch{return "unknown"}
 if(!r.ok)return "status "+r.status;
@@ -272,7 +275,7 @@ export class NoOpenCodeKey extends Error {
 /**
  * Starts OpenCode in `cwd` unless it answers already, installing it first if the VM lacks it, in one program: on a
  * provider such as Boat each program is several requests. A server that answers with another password, is OpenCode 1,
- * or does not answer properly is replaced. It runs in its own session, so it outlives the program, and its group is
+ * or fails three checks in a row is replaced: one slow or failed answer must not end agents running there. It runs in its own session, so it outlives the program, and its group is
  * what `stopOpenCode` ends.
  */
 export async function startOpenCode(box: Box, password: string, cwd: string, detail: (text: string) => void = () => {}) {
@@ -288,8 +291,9 @@ export async function startOpenCode(box: Box, password: string, cwd: string, det
         `. ${root}/env`,
         `[ -n "\${OPENCODE_API_KEY:-}" ] || { echo nokey; exit 0; }`,
         installOpenCodeCli,
+        `state="$(${probe})"; for _ in 1 2; do [ "$state" = unknown ] || break; sleep 1; state="$(${probe})"; done`,
         // In a subshell, as it exits once nothing listens.
-        `case "$(${probe})" in idle|busy) echo up; exit 0 ;; down) ;; *) (\n${stopScript}\n) ;; esac`,
+        `case "$state" in idle|busy) echo up; exit 0 ;; down) ;; *) (\n${stopScript}\n) ;; esac`,
         `setsid nohup bash -c 'echo $$ > ${pidPath}; exec bash ${startPath} "$1"' _ ${quote(cwd)} > ${dir}/server.log 2>&1 < /dev/null &`,
         waitScript.replace(/exit 0 ;;/, "echo up; exit 0 ;;"),
       ].join("\n"),
