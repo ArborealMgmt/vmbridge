@@ -31,23 +31,30 @@ const defaults = [
   { command: "workspace.focusNext", shortcut: shortcut("f6", { shiftKey: true }), whenAst: { type: "not", node: { type: "identifier", name: "terminalFocus" } } },
 ];
 
-/** A VM's T3 server, recording the settings patches it is sent and applying them shallowly. */
+/**
+ * A VM's T3 server, recording the settings patches it is sent and applying them shallowly. Like T3, it refuses a patch
+ * whose `branchNamePrefix` is not a string. While `held` is set, a patch waits for it before it applies.
+ */
 function settingsVm(settings: Wire = { sidebarAutoSettleAfterDays: 7, branchNamePrefix: "t3/" }) {
   const updates: Wire[] = [];
   const config = { environment: { orchestrationProtocolVersion: 2, capabilities: {} }, settings, keybindings: defaults, providers: [] };
+  const vm = { held: undefined as Promise<void> | undefined };
   const backend = {
     call: async (tag: string, payload: Wire) => {
       if (tag === "server.getConfig") return config;
       if (tag === "server.updateSettings") {
-        updates.push(payload.patch as Wire);
-        config.settings = { ...config.settings, ...(payload.patch as Wire) };
+        const patch = payload.patch as Wire;
+        updates.push(patch);
+        await vm.held;
+        if ("branchNamePrefix" in patch && typeof patch.branchNamePrefix !== "string") throw new Error("Invalid settings patch");
+        config.settings = { ...config.settings, ...patch };
         return config.settings;
       }
       return null;
     },
     request: () => () => {},
   } as unknown as Backend;
-  return { backend, updates };
+  return { backend, updates, config, vm };
 }
 
 /** A hub over `db` (fresh unless given, to stand for a restart), with vm1 and vm2 awake when their backends are given. */
@@ -179,6 +186,37 @@ describe("T3 settings", () => {
     expect(failure(garbled).managedSetting).toBe("branchNamePrefix");
     expect(hub.settings.get("t3Settings")).toEqual({});
     expect(vm1.updates).toEqual([]);
+    hub.close();
+  });
+
+  test("a saved null does not let a later value of another kind through", async () => {
+    const vm1 = settingsVm();
+    const { hub, call, value } = setup({ vm1: vm1.backend });
+    await hub.fleet.onConnect("vm1", vm1.backend);
+    // VM Bridge can't tell a nullable setting from this one, so it saves the null. The VM's T3 refuses it.
+    await value("server.updateSettings", { patch: { branchNamePrefix: null } });
+    await settle();
+    expect(vm1.config.settings.branchNamePrefix).toBe("t3/");
+    const garbled = await call("server.updateSettings", { patch: { branchNamePrefix: 42 } });
+    expect(failure(garbled).managedSetting).toBe("branchNamePrefix");
+    hub.close();
+  });
+
+  test("a change made while an earlier one is still on its way to a VM reaches it", async () => {
+    const vm1 = settingsVm();
+    const { hub, value } = setup({ vm1: vm1.backend });
+    await hub.fleet.onConnect("vm1", vm1.backend);
+    let release = () => {};
+    vm1.vm.held = new Promise((resolve) => (release = resolve));
+    await value("server.updateSettings", { patch: { branchNamePrefix: "me/" } });
+    // Back to what the VM had before the first change arrives there.
+    await value("server.updateSettings", { patch: { branchNamePrefix: "t3/" } });
+    await settle();
+    expect(vm1.updates).toEqual([{ branchNamePrefix: "me/" }]);
+    release();
+    await Bun.sleep(10);
+    expect(vm1.updates).toEqual([{ branchNamePrefix: "me/" }, { branchNamePrefix: "t3/" }]);
+    expect(vm1.config.settings.branchNamePrefix).toBe("t3/");
     hub.close();
   });
 });

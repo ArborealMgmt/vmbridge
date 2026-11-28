@@ -134,6 +134,8 @@ export class Hub extends EventEmitter<HubEvents> {
   private readonly wakeNotices = new Map<string, WakeNotice>();
   /** Next-turn settings a VM refused, by thread and command type, until the thread's next message or a newer one accepted. */
   private readonly refusedSettings = new Map<string, Set<string>>();
+  /** Each VM's latest T3 settings send, which the next waits for. */
+  private readonly settingsSends = new Map<string, Promise<void>>();
   private readonly projectionRefreshes = new Map<string, ReturnType<typeof setTimeout>>();
   /** The most saving a VM's changed threads may add to putting it to sleep. What is not saved by then keeps its last copy. */
   sleepSaveMs = 15_000;
@@ -639,7 +641,10 @@ export class Hub extends EventEmitter<HubEvents> {
    * as they connect. Throws naming the settings it can't save, without saving any.
    */
   updateFleetSettings(patch: Wire): Wire {
-    const refused = refusedSettings(patch, (this.config().settings ?? {}) as Wire);
+    // Checked against a VM's own settings, which T3 checked, not ones VM Bridge saved: a saved null takes any kind.
+    const [entry] = this.configs;
+    if (!entry) throw new Error("VM Bridge is starting its first VM. Try again in a minute.");
+    const refused = refusedSettings(patch, (entry[1].settings ?? {}) as Wire);
     if (refused.length > 0) throw new Error(refused.join(", "));
     this.settings.set("t3Settings", mergeSettings(this.settings.get("t3Settings"), patch));
     for (const vmId of this.fleet.connected()) {
@@ -650,8 +655,20 @@ export class Hub extends EventEmitter<HubEvents> {
     return this.config().settings as Wire;
   }
 
-  /** Sets the saved T3 settings on a VM whose T3 does not have them yet. Never throws. */
-  private async applyFleetSettings(vmId: string, backend: Backend) {
+  /**
+   * Sets the saved T3 settings on a VM whose T3 does not have them yet. Never throws. One VM's run one at a time, so a
+   * save made while an earlier one is on its way compares with what that one left on the VM, not what it had before.
+   */
+  private applyFleetSettings(vmId: string, backend: Backend) {
+    const next = (this.settingsSends.get(vmId) ?? Promise.resolve()).then(() => this.sendFleetSettings(vmId, backend));
+    this.settingsSends.set(vmId, next);
+    void next.then(() => {
+      if (this.settingsSends.get(vmId) === next) this.settingsSends.delete(vmId);
+    });
+    return next;
+  }
+
+  private async sendFleetSettings(vmId: string, backend: Backend) {
     const saved = this.settings.get("t3Settings");
     if (Object.keys(saved).length === 0 || hasSettings(this.configs.get(vmId)?.settings, saved)) return;
     try {
