@@ -505,7 +505,7 @@ export function Canvas({ overview, traffic, onPair }: { overview: Overview; traf
         <AlertDialogContent>
           <AlertDialogHeader>
             <AlertDialogTitle>Delete {deleting?.name}?</AlertDialogTitle>
-            <AlertDialogDescription>Its disk and any work that is not pushed are lost.</AlertDialogDescription>
+            <AlertDialogDescription>{deleteWarning(overview.projects.filter((project) => deleting?.projects.includes(project.id)))}</AlertDialogDescription>
           </AlertDialogHeader>
           <AlertDialogFooter>
             <AlertDialogCancel>Cancel</AlertDialogCancel>
@@ -524,6 +524,14 @@ export function Canvas({ overview, traffic, onPair }: { overview: Overview; traf
       </AlertDialog>
     </div>
   );
+}
+
+/** What deleting a VM loses. It names the repositories on it, as several can share one VM. */
+function deleteWarning(projects: ProjectInfo[]) {
+  const lost = "Its disk and any work that is not pushed are lost.";
+  if (projects.length === 0) return lost;
+  const names = new Intl.ListFormat("en", { type: "conjunction" }).format(projects.map((project) => project.title));
+  return `It holds ${names}. ${lost}`;
 }
 
 /** Shows a failed menu action as a toast, since a menu has nowhere to show it once closed. */
@@ -910,7 +918,7 @@ function VmDetails({ vm, overview, now, onClose }: { vm: VmInfo; overview: Overv
             <AlertDialogContent>
               <AlertDialogHeader>
                 <AlertDialogTitle>Delete {vm.name}?</AlertDialogTitle>
-                <AlertDialogDescription>Its disk and any work that is not pushed are lost.</AlertDialogDescription>
+                <AlertDialogDescription>{deleteWarning(projects)}</AlertDialogDescription>
               </AlertDialogHeader>
               <AlertDialogFooter>
                 <AlertDialogCancel>Cancel</AlertDialogCancel>
