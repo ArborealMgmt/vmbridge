@@ -238,8 +238,6 @@ export interface VmOpenCodeSession {
   activity: SessionActivity;
   /** Ms since the epoch. */
   updatedAt: number;
-  /** Reopens its worktree from a terminal in a clone of the repository. Null for the checkout, which has no worktree to open. */
-  resumeCommand: string | null;
   /** The pull request from its branch, when it has one and VM Bridge has a GitHub token. */
   pullRequest: PullRequest | null;
 }

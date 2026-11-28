@@ -1,10 +1,8 @@
 import { useState, type ReactNode } from "react";
 import { HugeiconsIcon, type IconSvgElement } from "@hugeicons/react";
 import { GitMergeIcon, GitPullRequestClosedIcon, GitPullRequestDraftIcon, GitPullRequestIcon } from "@hugeicons/core-free-icons";
-import { toast } from "sonner";
 import type { ProjectInfo, PullRequest, SessionActivity, SessionAgent, VmOpenCodeSession, VmSession } from "@vmbridge/contracts";
 import { cn } from "@/lib/utils";
-import { copyText } from "@/lib/clipboard";
 import t3code from "./assets/agents/t3code.png";
 import { AgentLogo, ProjectIcon } from "./brand.tsx";
 import { SessionStatus } from "./SessionStatus.tsx";
@@ -58,17 +56,13 @@ interface SessionRowProps {
   /** The app and provider, named, for the logo's tooltip. */
   appLabel: string;
   pullRequest: PullRequest | null;
-  /** What clicking the row does, with its tooltip. */
-  open?: { title: string; run: (target: HTMLElement) => void };
 }
 
 /** A session laid out like an item in T3's sidebar: its project and status, its title, then its model, pull request and app. */
-function SessionRow({ project, title, activity, model, app, provider, appLabel, pullRequest, open }: SessionRowProps) {
+function SessionRow({ project, title, activity, model, app, provider, appLabel, pullRequest }: SessionRowProps) {
   const pull = pullRequest && pullRequestLooks[pullRequest.state];
   return (
-    <div className={cn("relative flex min-w-0 flex-col gap-1 rounded-lg border px-3 py-2.5", open && "hover:bg-muted")}>
-      {/* Over the whole row, so the pull request's link can sit above it rather than inside a button. */}
-      {open && <button type="button" className="absolute inset-0 cursor-pointer rounded-lg" title={open.title} aria-label={`${title}: ${open.title}`} onClick={(event) => open.run(event.currentTarget)} />}
+    <div className="flex min-w-0 flex-col gap-1 rounded-lg border px-3 py-2.5">
       <div className="flex min-w-0 items-center justify-between gap-2">
         <span className="flex min-w-0 items-center gap-1.5 text-xs text-muted-foreground">
           {project && <ProjectIcon icon={project.icon} />}
@@ -85,7 +79,7 @@ function SessionRow({ project, title, activity, model, app, provider, appLabel, 
               href={pullRequest.url}
               target="_blank"
               rel="noreferrer"
-              className={cn("relative flex items-center gap-1 font-medium hover:underline", pull.className)}
+              className={cn("flex items-center gap-1 font-medium hover:underline", pull.className)}
               title={`${pull.label} pull request #${pullRequest.number}`}
             >
               <HugeiconsIcon icon={pull.icon} className="size-3.5" strokeWidth={2} />
@@ -116,9 +110,9 @@ export function T3SessionItem({ session, project }: { session: VmSession; projec
   );
 }
 
-/** A VM's OpenCode session. Clicking it copies the command that opens its worktree again, when it has one. */
+/** A VM's OpenCode session. */
 export function OpenCodeSessionItem({ session, project }: { session: VmOpenCodeSession; project: ProjectInfo | undefined }) {
-  const { provider, resumeCommand } = session;
+  const { provider } = session;
   return (
     <SessionRow
       project={project}
@@ -129,17 +123,6 @@ export function OpenCodeSessionItem({ session, project }: { session: VmOpenCodeS
       provider={provider && <ProviderMark provider={provider} className="size-2.5" />}
       appLabel={["OpenCode", provider?.name].filter(Boolean).join(", ")}
       pullRequest={session.pullRequest}
-      open={
-        resumeCommand
-          ? {
-              title: resumeCommand,
-              run: async (target) => {
-                if (await copyText(resumeCommand, target)) toast.success("Copied.");
-                else toast.error("Copy failed.");
-              },
-            }
-          : undefined
-      }
     />
   );
 }
