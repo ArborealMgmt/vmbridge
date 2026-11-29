@@ -25,7 +25,7 @@ export interface SidebarOptions {
  * It is JavaScript in a string, with no backticks or interpolation, so it is written out as it reads here.
  */
 const plugin = `import { Plugin } from "@opencode/plugin/tui"
-import { useKeyboard } from "@opentui/solid"
+import { useKeyboard, usePaste } from "@opentui/solid"
 import { createEffect, createMemo, createSignal, For, on, onCleanup, Show } from "solid-js"
 
 const opener = process.platform === "darwin" ? ["open"] : process.platform === "win32" ? ["rundll32", "url.dll,FileProtocolHandler"] : ["xdg-open"]
@@ -150,21 +150,39 @@ function forward(base, ports) {
 const token = btoa("opencode:" + (process.env.OPENCODE_PASSWORD ?? ""))
 
 const wakeEveryMs = 30_000
+/** A pause this long between keys starts a new prompt, as after one was sent or the user stepped away. */
+const newPromptAfterMs = 20_000
+
+/** Control characters, such as a pasted newline, as spaces, so they part words. */
+const spaced = (text) => Array.from(text, (char) => (char.charCodeAt(0) < 32 ? " " : char)).join("")
+/** Two words of two or more characters, such as "push it": a prompt being written, not a stray key. */
+const looksLikePrompt = (text) => text.split(" ").filter((word) => word.length >= 2).length >= 2
 
 /**
- * Typing starts a sleeping VM waking, so it is up, or nearly, by the time the prompt is sent, and on an awake VM it
- * counts as activity. Only printable keys count, at most once every 30 seconds. It renders nothing.
+ * Typing a prompt starts a sleeping VM waking, so it is up, or nearly, by the time the prompt is sent, and on an awake
+ * VM it counts as activity. Plugins cannot read the prompt, and enter and backspace never reach them, so what is typed
+ * is followed from printable keys and pastes, starting again after a pause. It is sent at most once every 30 seconds.
+ * It renders nothing.
  */
 function WakeOnTyping(props) {
-  let last = 0
+  let typed = ""
+  let lastKey = 0
+  let lastWake = 0
+  const add = (text) => {
+    const now = Date.now()
+    if (now - lastKey > newPromptAfterMs) typed = ""
+    lastKey = now
+    typed += text
+    if (!looksLikePrompt(typed) || now - lastWake < wakeEveryMs) return
+    lastWake = now
+    fetch(props.url, { method: "POST", headers: { authorization: "Basic " + token }, signal: AbortSignal.timeout(10_000) }).catch(() => {})
+  }
   useKeyboard((key) => {
     const code = key.sequence?.length === 1 ? key.sequence.charCodeAt(0) : 0
     if (key.eventType === "release" || key.ctrl || key.meta || code < 32 || code === 127) return
-    const now = Date.now()
-    if (now - last < wakeEveryMs) return
-    last = now
-    fetch(props.url, { method: "POST", headers: { authorization: "Basic " + token }, signal: AbortSignal.timeout(10_000) }).catch(() => {})
+    add(key.sequence)
   })
+  usePaste((event) => add(" " + spaced(new TextDecoder().decode(event.bytes)) + " "))
   return null
 }
 
