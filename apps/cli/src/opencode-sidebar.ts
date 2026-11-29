@@ -58,12 +58,15 @@ function syncText(sync) {
   return sync.ahead + " ahead, " + sync.behind + " behind " + sync.base
 }
 
+/** A line for each VM state VM Bridge reports, so the sidebar never goes blank on one. */
 const vmLine = {
   ready: { text: "Running", kind: "success" },
   busy: { text: "Running", kind: "success" },
-  sleeping: { text: "Asleep, a prompt wakes it", kind: "warning" },
+  sleeping: { text: "Asleep, typing a prompt wakes it", kind: "warning" },
   starting: { text: "Waking up", kind: "warning" },
   provisioning: { text: "Starting up", kind: "warning" },
+  error: { text: "Error, see the dashboard", kind: "error" },
+  gone: { text: "Gone from the provider", kind: "error" },
 }
 
 /** The bridge in VM Bridge's logo, drawn in Braille dots. */
