@@ -7,14 +7,17 @@ VM Bridge runs every VM through `@opencoredev/sandbox-sdk` 1.2.0. You can add se
 | Sizes (small / medium / large) | 2/4 GB, 4/8 GB, 8/16 GB | 1/4 GB, 2/8 GB, 4/16 GB | 1/1 GB, 2/4 GB, 4/8 GB | 2/2 GB, 4/4 GB, 8/8 GB | 4/8 GB for all three | 2/4 GB, 4/8 GB, 8/16 GB | 1/2 GB, 2/4 GB, 4/8 GB | 2/4 GB for all three | 4/8 GB for all three |
 | Idle sleep | stop (disk kept) | pause (memory kept) | stop (disk kept) | pause (memory kept) | pause (memory kept) | pause (memory kept) | checkpoint, then destroy | pause (memory kept) | stop (disk kept) |
 | Wake | resume | resume | start | resume | resume | resume | new VM from checkpoint (new sandbox ID) | resume | start (a full reboot) |
-| Snapshot | no (SDK) | yes | yes (files only) | yes, and delete | yes (memory and disk) | yes, and delete | checkpoint (files only) | yes | not used |
+| Default size | small | medium | medium | medium | medium | medium | medium | medium | medium |
+| Snapshot | yes, and delete | yes | yes (files only) | yes, and delete | yes (memory and disk) | yes, and delete | checkpoint (files only) | yes | not used |
 | T3 port reachable through | preview host, `_port_auth` cookie | public default proxy | private preview, `X-Daytona-Preview-Token` header | public URL | public `*.style.dev` domain | public published port | public domain declared at create | private preview, token header | private port, `Kubi-Port-Token` header |
 | Agent sign-ins | VM Bridge | VM Bridge | VM Bridge | VM Bridge | VM Bridge | VM Bridge | VM Bridge | VM Bridge | VM Bridge |
 | GitHub | VM Bridge | VM Bridge | VM Bridge | VM Bridge | VM Bridge | VM Bridge | VM Bridge | VM Bridge | VM Bridge |
 | Provider safety net if VM Bridge is down | auto-stop 12 h after start, pushed back while agents work | auto-suspend after 60 min idle | auto-stop after 60 min without preview or toolbox traffic | auto-pause 60 min after start or wake, pushed back while agents work | auto-pause after 60 min without network traffic | auto-suspend after 30 min idle | none | auto-pause after 12 h awake | none |
 | Extra package | none | `@boxd-sh/sdk` | none | none | none | none | `railway` | none | none |
 
-Public previews (boxd, E2B, Freestyle, Instabox, Railway) expose the T3 server port. The T3 server requires its own bearer session token on every route, and only VM Bridge holds it.
+Public previews (boxd, E2B, Freestyle, Instabox, Railway) expose the T3 server port. The T3 server requires its own bearer session token on every route, and only VM Bridge holds it. Each VM also opens OpenCode's server on port 4096 and a relay to dev servers on port 4797, both through the same route as T3. OpenCode answers only with the VM's OpenCode password, and the relay only with a header carrying that password.
+
+The default size is what new VMs get unless **Settings**, **VMs** or a repository picks another. Several repositories share a VM while it has room (see the README's Shared VMs section).
 
 ## Provider notes
 

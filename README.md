@@ -1,20 +1,24 @@
 # VM Bridge
 
-![VM Bridge: every T3 Code project gets its own cloud computer](docs/social-preview.png)
+![VM Bridge: T3 Code and OpenCode agents on cloud VMs](docs/social-preview.png)
 
 VM Bridge is a free, open source server that runs [T3 Code](https://github.com/pingdotgg/t3code)
-agents on cloud VMs. Pair T3 Code with it once, and it gives each project its own VM (and more when
-the project gets busy), puts idle VMs to sleep and wakes them when you send a message. It runs on macOS and Linux, and you pay only your
-cloud provider for the VMs.
+and [OpenCode](https://opencode.ai) agents on cloud VMs. Pair T3 Code with it once, or run
+`vb opencode` in a repository. Repositories share VMs that have room, and VM Bridge makes a new VM
+only when none does. Idle VMs sleep and wake when you send a message. It runs on macOS and Linux, and
+you pay only your cloud provider for the VMs.
 
 Website and docs: [vmbridge.ordinity.com](https://vmbridge.ordinity.com)
 
 - Use several providers at once: boxd, Instabox, Daytona, Boat, Railway, E2B, Freestyle,
   Superserve and Kubi. New VMs go to your default provider, or to the one you pick for a repository.
-- A VM sleeps when it sits idle and wakes when you send a message. Opening a thread, typing in it,
-  searching files with @ or attaching a file starts waking its VM, so it is up by the time you send.
-- Small VMs by default. When a project runs more threads than its VM can take, new threads go to
-  another VM for that project.
+- `vb opencode` opens OpenCode in your terminal while the agent works in its own worktree on a VM,
+  with the branch, its pull request and the VM in OpenCode's sidebar. See [OpenCode](#opencode).
+- A VM sleeps when it sits idle and wakes when you send a message or an OpenCode prompt. Opening a
+  thread, typing in it, searching files with @ or attaching a file starts waking its VM, so it is up
+  by the time you send.
+- Repositories share VMs. A repository goes on a VM with room, and a busy one spreads over more VMs.
+  See [Shared VMs](#shared-vms).
 - One dashboard, behind a password, for providers, GitHub, agent sign-ins, pairing devices and a
   live view of your VMs.
 - Environment variables you set once reach every VM, for agents and shells.
@@ -47,7 +51,8 @@ macOS and Linux:
 curl -fsSL https://raw.githubusercontent.com/vkpdeveloper/vmbridge/main/install.sh | sh
 ```
 
-This installs one `vmbridge` file in `~/.local/bin` (set `VMBRIDGE_INSTALL_DIR` to change it).
+This installs one `vmbridge` file in `~/.local/bin` (set `VMBRIDGE_INSTALL_DIR` to change it), and
+`vb` as a short name for it unless you already have a `vb`.
 
 To update, run `vmbridge update`. It downloads the latest release for this machine, checks it against
 the release's `SHA256SUMS` (and its build attestation too, when the GitHub CLI is installed and signed
@@ -71,25 +76,31 @@ gh attestation verify "${VMBRIDGE_INSTALL_DIR:-$HOME/.local/bin}/vmbridge" --rep
 2. Choose a dashboard password, add a provider, sign in your agents and choose whether to bring your
    skills and instructions. GitHub is under **Accounts** in the dashboard.
 3. Under **Settings**, **Devices**, create a pairing link and paste it into T3 Code as a remote environment.
+   For OpenCode, run `vb opencode` in a repository instead (see [OpenCode](#opencode)).
 
-Start a thread in T3 Code and VM Bridge brings up a VM for it.
+Start a thread in T3 Code and VM Bridge puts its repository on a VM.
 
-## Busy projects
+## Shared VMs
 
-New VMs get about 2 vCPU and 8 GB (the closest size each provider has) unless you pick a size in
-**Settings** or for a repository. A project starts on one VM. When you start a new thread, VM Bridge
-picks one of the project's VMs that has room: fewer than 2 running turns per vCPU, under 80% of its
-memory used and at least 3 GB of disk free. In our tests, 2 turns per vCPU took 1.5x to 2x as long as
-one turn alone, 3 per vCPU took 2x, and 4 per vCPU took over 3x, with tests starting to fail.
+VMs are not tied to one repository. New VMs get each provider's default size (listed in
+[docs/PROVIDERS.md](docs/PROVIDERS.md)) unless you pick a size under **Settings**, **VMs** or for a
+repository. A VM has room while it runs fewer than 2 turns per vCPU, uses under 80% of its memory and
+has at least 3 GB of disk free. In our tests, 2 turns per vCPU took 1.5x to 2x as long as one turn
+alone, 3 per vCPU took 2x, and 4 per vCPU took over 3x, with tests starting to fail.
 
-- An awake VM with room comes first (the least loaded), then a sleeping one, which is woken.
-- With no room anywhere, VM Bridge adds a VM like the project's first one, up to 4 per project.
+- A repository that needs a VM goes on an existing VM of the provider and size it uses that has room,
+  the least loaded awake one first, then a sleeping one, which is woken. VM Bridge makes a new VM only
+  when none has room. Each repository gets its own folder, such as `/workspace/my-app`.
+- New threads and OpenCode worktrees go to the least loaded of the repository's VMs with room. With
+  no room anywhere, the repository spreads to another VM, one with room that other repositories use
+  or a new one, up to 4 per repository.
 - If the provider refuses a new VM (quota, billing), the thread goes to the least loaded VM, and
   its setup shows why it may be slow. VM Bridge tries adding a VM again after 10 minutes.
 - Threads never move. A thread's worktree, branch and unpushed changes stay on the VM it started on.
   Subagents an agent starts run on its VM too.
 - Extra VMs sleep when idle like any other, and are never deleted on their own, since they may hold
-  unpushed work. Delete one from the dashboard when you no longer need it.
+  unpushed work. Delete one from the dashboard when you no longer need it: the dashboard names every
+  repository on it first.
 - The project's branch list shows branches from all its VMs, without pushing. A new thread started
   from a branch only some VMs have goes to one of those, even a busy one, since a new VM would not have
   it. If those VMs are gone, the usual rules apply.
@@ -297,13 +308,21 @@ an agent starts in the worktree shows up there too, at a `localhost` address on 
 VM Bridge relays to the VM, so its page and live reload work as if it ran locally.
 
 The dashboard lists each VM's OpenCode sessions beside its T3 threads, with the model, the repository
-and branch, and whether the agent is working. Clicking one copies the `vb opencode resume` command
-that reopens its worktree.
+and branch, its pull request, and whether the agent is working.
 
 It needs an OpenCode API key in **Accounts** and OpenCode 2 on your computer
 (`npm install -g @opencode/cli`). On the computer VM Bridge runs on, the command signs itself in; on
-another, run `vb login` once with a pairing link from **Devices**. When you close OpenCode, the
-worktree is removed unless it has changes or commits that are not pushed.
+another, run `vb login` once with a pairing link from **Devices**. `--branch <name>` starts the
+worktree from another branch.
+
+When you close OpenCode, VM Bridge removes the worktree and its branch in the background, unless
+something would be lost or it cannot tell: uncommitted or untracked files, commits that are not on
+the remote, an OpenCode agent still running on the VM, a VM that is asleep, or a git check that fails.
+A kept worktree shows in `vb opencode resume`.
+
+OpenCode agents keep running after you close OpenCode, and a VM with one running stays awake. Once
+none is and nothing has used the VM for the idle time, it sleeps like any other. A prompt or request
+from OpenCode wakes it.
 
 `vb opencode resume` lists the repository's worktrees still on its VMs, last used first. Each shows
 the branch it is on, that branch's pull request when GitHub has one, its VM and whether that VM is
@@ -312,7 +331,8 @@ VMs that are awake, so every worktree on a running VM shows, and no VM is woken 
 OpenCode opens in the session you last prompted there. `vb opencode resume <id>` skips the list.
 
 To connect an OpenCode app yourself, choose **Connect OpenCode** next to a repository on the
-dashboard.
+dashboard. The dialog shows the address and password, and a QR code to connect from your phone that
+works once, for 10 minutes. **New password** signs out every OpenCode client of that repository.
 
 ## License
 

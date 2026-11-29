@@ -50,7 +50,7 @@ Limitation.
 
 **Why it matters.** For one server this is fine. For a bridge, every request must be routed to the VM that owns it, so routing has to be reverse engineered from payload contents, including a scan of every cached shell to find which VM owns a `runId`.
 
-**What VM Bridge does.** `Hub.targets` walks the whole payload looking for thread IDs, project IDs, path-like keys and run IDs (`apps/server/src/gateway/hub.ts:515`); `Hub.route` refuses requests that name zero or several VMs (`apps/server/src/gateway/hub.ts:549`). `filesystem.getMetadata` is split into one call per path (`apps/server/src/gateway/rpc.ts:281`).
+**What VM Bridge does.** `Hub.targets` walks the whole payload looking for thread IDs, project IDs, path-like keys and run IDs (`apps/server/src/gateway/hub.ts:909`). `Hub.route` sends a request that names a thread or a path on a VM to that VM, and one that names only a project to the project's primary VM, since a project can be on several VMs and a VM can hold several projects. It refuses requests that name no VM or several (`apps/server/src/gateway/hub.ts:943`). `filesystem.getMetadata` is split into one call per path (`apps/server/src/gateway/rpc.ts:405`).
 
 **Suggested change.** Include `projectId` or `threadId` on every request that acts on a project or thread, even when the server could work it out from a path.
 
