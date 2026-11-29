@@ -13,6 +13,7 @@ import { boxdWeb, useBoxdWeb } from "./boxd-web.ts";
 import { daytonaProvider } from "./daytona.ts";
 import { e2bProvider } from "./e2b.ts";
 import { kubiProvider } from "./kubi.ts";
+import { vastProvider } from "./vast.ts";
 import { sleep } from "../runtime.ts";
 import { notFound, retryNotFound, sdkDriver } from "./sdk.ts";
 import { required, type Box, type ProviderDefinition } from "./types.ts";
@@ -313,6 +314,7 @@ export const providers: Record<ProviderId, ProviderDefinition> = {
   kubi: kubiProvider,
   railway: railwayProvider,
   superserve: superserveProvider,
+  vast: vastProvider,
 };
 
 /** Whether VMs on this provider have a screen to watch (see watch/). */

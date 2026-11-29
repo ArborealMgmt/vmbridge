@@ -14,6 +14,7 @@ const fakeValues: Record<ProviderId, Record<string, string>> = {
   kubi: { apiKey: "kubi_fake" },
   railway: { token: "00000000-0000-0000-0000-000000000000", environmentId: "00000000-0000-0000-0000-000000000000" },
   superserve: { apiKey: "ss_live_fake" },
+  vast: { apiKey: "vast_fake" },
 };
 
 export interface Result {
@@ -25,7 +26,8 @@ export interface Result {
 
 function checks() {
   const open = (id: ProviderId) => providers[id].open({ values: fakeValues[id] });
-  const verify = Object.keys(providers).map((id) => ({ name: id, call: () => open(id as ProviderId).verify() }));
+  // Vast.ai reaches VMs with the `ssh` command, which Workers do not have, so it is not checked here.
+  const verify = Object.keys(providers).filter((id) => id !== "vast").map((id) => ({ name: id, call: () => open(id as ProviderId).verify() }));
   return [
     ...verify,
     // Railway's verify uses the SDK adapter's own fetch. These two go through the `railway` package.

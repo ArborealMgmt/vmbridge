@@ -12,6 +12,7 @@ import instabox from "./assets/providers/instabox.svg";
 import kubi from "./assets/providers/kubi.svg";
 import railway from "./assets/providers/railway.svg";
 import superserve from "./assets/providers/superserve.svg";
+import vast from "./assets/providers/vast.svg";
 
 /** The VM Bridge mark: a bridge between your device and a VM. Same drawing as assets/logo.svg. */
 export function Logo({ className }: { className?: string }) {
@@ -39,6 +40,7 @@ const providerLogos: Record<string, { src: string; tile: string; inset: string }
   e2b: { src: e2b, tile: "bg-black", inset: "" },
   freestyle: { src: freestyle, tile: "bg-white", inset: "p-[18%]" },
   superserve: { src: superserve, tile: "bg-[#141414]", inset: "" },
+  vast: { src: vast, tile: "bg-black", inset: "p-[22%]" },
 };
 
 export function ProviderLogo({ id, className }: { id: ProviderId | string; className?: string }) {

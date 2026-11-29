@@ -21,6 +21,7 @@ const providerColors: Record<ProviderId, string> = {
   kubi: "#4ca464",
   railway: "#9085e9",
   superserve: "#e66767",
+  vast: "#315fff",
 };
 const otherColor = "#5c5c5c";
 

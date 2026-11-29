@@ -33,6 +33,9 @@ const hoursPerMonth = 730;
 // Daytona's built-in snapshots VM Bridge creates from (see providers/daytona.ts) fix the reserved disk.
 const daytonaDisk = { small: 3, medium: 8, large: 10 };
 
+// Disk sizes of the Vast.ai sizes (see providers/vast.ts).
+const vastDisk = { small: 40, medium: 60, large: 100 };
+
 const published: Record<ProviderId, Published> = {
   boat: {
     currency: "USD",
@@ -140,11 +143,26 @@ const published: Record<ProviderId, Published> = {
     snapshots: "No separate price; saved changes bill as storage.",
     plans: "Developer: $20 a month, all of it usage. Pro: $250.",
   },
+  vast: {
+    currency: "USD",
+    source: "https://vast.ai/pricing",
+    asOf: "2026-11-30",
+    running: { perSize: { small: 0.058, medium: 0.07, large: 0.109 } },
+    asleep: { diskGibHour: 0.2 / hoursPerMonth, diskGib: vastDisk },
+    storageGibMonth: 0.2,
+    sleeping: "A stopped VM pays only for its disk, about $0.20 per GB a month (some hosts charge $0.40).",
+    snapshots: "Not available.",
+    plans: "Prepaid credit, billed per second. At zero credit Vast.ai stops your VMs.",
+    caveat: "Prices are the cheapest offers for any GPU and change by host. Picking a GPU model costs more.",
+  },
 };
 
-/** "2 vCPU, 4 GB" from a provider's size labels. Memory is taken as GiB, as the pricing pages bill it. */
+/**
+ * "2 vCPU, 4 GB" from a provider's size labels, or the least a size gets from labels such as Vast.ai's
+ * "1 GPU, 4+ vCPU, 8+ GB, 40 GB disk". Memory is taken as GiB, as the pricing pages bill it.
+ */
 export function machine(provider: ProviderId, size: VmSize) {
-  const match = /^(\d+) vCPU, (\d+) GB$/.exec(providers[provider].sizes[size]);
+  const match = /(?:^|, )(\d+)\+? vCPU, (\d+)\+? GB(?:,|$)/.exec(providers[provider].sizes[size]);
   if (!match) throw new Error(`Unreadable size label for ${provider} ${size}.`);
   return { vcpu: Number(match[1]), gib: Number(match[2]) };
 }
