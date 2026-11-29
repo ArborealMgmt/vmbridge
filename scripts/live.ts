@@ -34,14 +34,14 @@ async function admin<T = Json>(method: string, path: string, body?: unknown): Pr
   if (!cookie) {
     const login = await fetch(`${base}/admin/api/login`, {
       method: "POST",
-      headers: { "content-type": "application/json" },
+      headers: { origin: base, "content-type": "application/json" },
       body: JSON.stringify({ key: (await Bun.file(keyFile!).text()).trim() }),
     });
     cookie = login.headers.get("set-cookie")!.split(";")[0]!;
   }
   const response = await fetch(`${base}/admin/api${path}`, {
     method,
-    headers: { cookie, "content-type": "application/json" },
+    headers: { cookie, origin: base, "content-type": "application/json" },
     body: body === undefined ? undefined : JSON.stringify(body),
   });
   const value = (await response.json()) as T & { error?: string };
