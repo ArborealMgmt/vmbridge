@@ -6,6 +6,7 @@ import { Faq } from "@/components/Faq";
 import { Hero } from "@/components/Hero";
 import { Install } from "@/components/Install";
 import { Lifecycle } from "@/components/Lifecycle";
+import { OpenCode } from "@/components/OpenCode";
 import { Providers } from "@/components/Providers";
 import { Routing } from "@/components/Routing";
 import { Screens } from "@/components/Screens";
@@ -68,6 +69,7 @@ export default function Home() {
       <LandingMain>
         <Hero />
         <Steps />
+        <OpenCode />
         <Lifecycle />
         <Routing />
         <Providers />

@@ -9,7 +9,7 @@ import { rails } from "@/lib/styles";
 
 const title = "VM Bridge FAQ";
 const description =
-  "Thirteen questions and answers about VM Bridge: what it does, which providers and agents it supports, cost, sleep and wake, and where your data and keys live.";
+  "Fourteen questions and answers about VM Bridge: what it does, T3 Code and OpenCode, providers, shared VMs, cost, sleep and wake, and where your keys live.";
 
 export const metadata: Metadata = {
   title: { absolute: title },

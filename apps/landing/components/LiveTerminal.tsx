@@ -21,7 +21,7 @@ const helpWidth = Math.max(...copy.terminal.help.map(([cmd]) => cmd.length)) + 2
 
 /**
  * The live terminal: plays the startup script once when it scrolls into view, then the
- * prompt becomes a real input. Typed commands print instantly: the five real CLI commands,
+ * prompt becomes a real input. Typed commands print instantly: the real CLI commands,
  * help, sleep, wake and clear. Up-arrow recalls history; clicking anywhere in the box
  * focuses the input.
  * The panel is fixed height at every width: output scrolls, the prompt stays pinned.
@@ -131,7 +131,8 @@ export function LiveTerminal({
     }
     setHistory((h) => [...h, raw.trim()]);
     const echo = `$ ${raw.trim()}`;
-    const script = cliScripts.find((s) => s[0] === `$ ${name}`);
+    // `vb` is the short name the installer adds for vmbridge.
+    const script = cliScripts.find((s) => s[0] === `$ ${name.replace(/^vb\b/, "vmbridge")}`);
     if (script) {
       setLines((l) => [...l, echo]);
       print(script.filter((t) => !t.startsWith("$ ")));

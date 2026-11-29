@@ -6,9 +6,9 @@ export const site = {
   /** The canonical address. The vercel.app address serves the same pages with canonical links to this one. */
   url: "https://vmbridge.ordinity.com",
   name: "VM Bridge",
-  title: "VM Bridge: run T3 Code agents on cloud VMs",
+  title: "VM Bridge: run T3 Code and OpenCode agents on cloud VMs",
   description:
-    "VM Bridge runs T3 Code agents on cloud VMs. Each project gets its own VM, and more when it is busy. VMs sleep when idle and wake on your next message. Free and open source.",
+    "VM Bridge runs T3 Code and OpenCode agents on cloud VMs. Repositories share VMs with room, idle VMs sleep, and your next message wakes them. Free and open source.",
   version: pkg.version,
 };
 
@@ -17,5 +17,5 @@ export const openGraph = {
   type: "website",
   siteName: site.name,
   locale: "en_US",
-  images: [{ url: "/og.png", type: "image/png", width: 1200, height: 630, alt: "VM Bridge: every T3 Code project gets its own cloud computer" }],
+  images: [{ url: "/og.png", type: "image/png", width: 1200, height: 630, alt: "VM Bridge: T3 Code and OpenCode agents on cloud VMs" }],
 } satisfies Metadata["openGraph"];

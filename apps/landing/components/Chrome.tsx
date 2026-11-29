@@ -27,6 +27,9 @@ export function Nav() {
           <Link href="/#how" className={`hidden sm:block ${linkClass} ${underline}`}>
             {copy.nav.how}
           </Link>
+          <Link href="/#opencode" className={`hidden sm:block ${linkClass} ${underline}`}>
+            {copy.nav.opencode}
+          </Link>
           <Link href="/#providers" className={`hidden sm:block ${linkClass} ${underline}`}>
             {copy.nav.providers}
           </Link>
@@ -76,6 +79,7 @@ function FooterColumn({ label, links }: { label: string; links: { label: string;
 export function Footer() {
   const siteLinks = [
     { label: copy.footer.links.setup, href: "/#how" },
+    { label: copy.footer.links.opencode, href: "/#opencode" },
     { label: copy.footer.links.sleepWake, href: "/#lifecycle" },
     { label: copy.footer.links.providers, href: "/#providers" },
     { label: copy.footer.links.dashboard, href: "/#dashboard" },

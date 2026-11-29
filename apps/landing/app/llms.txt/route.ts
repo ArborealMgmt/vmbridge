@@ -17,7 +17,7 @@ Install on macOS or Linux:
 ${install}
 \`\`\`
 
-This installs one \`vmbridge\` file in \`~/.local/bin\`. Run \`vmbridge\`, choose a dashboard password, open \`/dashboard\` on one of the addresses it prints, add a provider, connect GitHub, sign in your agents and create a pairing link for T3 Code. Current version: ${site.version}.
+This installs one \`vmbridge\` file in \`~/.local/bin\`, with \`vb\` as a short name. Run \`vmbridge\` and open the setup link it prints to choose a dashboard password. Then add a provider, connect GitHub and sign in your agents. Create a pairing link for T3 Code, or run \`vb opencode\` in a repository. Current version: ${site.version}.
 
 ${faq
   .slice(1)
@@ -26,7 +26,7 @@ ${faq
 
 ## Docs
 
-- [Docs](${site.url}/docs): install, setup, pairing T3 Code, OpenCode (\`vb opencode\`), how requests flow, sleep and wake, providers, agent sign-ins, environment variables, skills, AGENTS.md, Tailscale, data and security, troubleshooting
+- [Docs](${site.url}/docs): install, setup, pairing T3 Code, OpenCode (\`vb opencode\`), how requests flow, shared VMs, sleep and wake, providers, agent sign-ins, environment variables, skills, instructions, Tailscale, data and security, troubleshooting
 - [FAQ](${site.url}/faq): the questions answered above, on one page
 - [Providers](${blob}/docs/PROVIDERS.md): sizes, sleep behaviour, safety nets and measured times for each provider
 - [README](${github}#readme): install and commands
