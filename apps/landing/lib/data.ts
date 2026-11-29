@@ -1,4 +1,4 @@
-export type ProviderId = "boxd" | "instabox" | "daytona" | "boat" | "railway" | "e2b" | "freestyle" | "superserve" | "kubi";
+export type ProviderId = "boxd" | "instabox" | "daytona" | "boat" | "railway" | "e2b" | "freestyle" | "superserve" | "kubi" | "vast";
 
 export interface Provider {
   id: ProviderId;
@@ -155,6 +155,20 @@ export const providers: Provider[] = [
     reach: "Private port with a token header",
     safetyNet: "None",
   },
+  {
+    id: "vast",
+    name: "Vast.ai",
+    logo: "/providers/vast.svg",
+    tile: "#000",
+    inset: "22%",
+    color: "#315fff",
+    sleep: "Stop, disk kept",
+    wake: "Start (a reboot)",
+    sizes: ["1 GPU, 4+ vCPU, 8+ GB", "1 GPU, 8+ vCPU, 16+ GB", "1 GPU, 16+ vCPU, 32+ GB"],
+    defaultSize: "small",
+    reach: "SSH tunnel",
+    safetyNet: "None",
+  },
 ];
 
 export const github = "https://github.com/vkpdeveloper/vmbridge";
@@ -291,7 +305,7 @@ export const faq = [
   {
     question: "Which cloud providers does VM Bridge support?",
     answer:
-      "VM Bridge supports boxd, Instabox, Daytona, Boat, Railway, E2B, Freestyle, Superserve and Kubi. You can add several at once, pick a default for new VMs, and send a repository to a given provider.",
+      "VM Bridge supports boxd, Instabox, Daytona, Boat, Railway, E2B, Freestyle, Superserve, Kubi and Vast.ai. You can add several at once, pick a default for new VMs, and send a repository to a given provider.",
   },
   {
     question: "Which coding agents can I use?",

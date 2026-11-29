@@ -11,7 +11,7 @@ you pay only your cloud provider for the VMs.
 Website and docs: [vmbridge.ordinity.com](https://vmbridge.ordinity.com)
 
 - Use several providers at once: boxd, Instabox, Daytona, Boat, Railway, E2B, Freestyle,
-  Superserve and Kubi. New VMs go to your default provider, or to the one you pick for a repository.
+  Superserve, Kubi and Vast.ai. New VMs go to your default provider, or to the one you pick for a repository.
 - `vb opencode` opens OpenCode in your terminal while the agent works in its own worktree on a VM,
   with the branch, its pull request and the VM in OpenCode's sidebar. See [OpenCode](#opencode).
 - A VM sleeps when it sits idle and wakes when you send a message or an OpenCode prompt. Opening a
@@ -118,6 +118,23 @@ A Kubi VM is a whole desktop, and VM Bridge lets you and its agents use it:
   screen.
 - **Kubi screen control:** add an optional second Kubi key, with only `read` and `control`, in the
   provider's settings and agents also get Kubi's own screen-control tools.
+
+How it works: [docs/PROVIDERS.md](docs/PROVIDERS.md).
+
+## Vast.ai VMs
+
+Vast.ai rents GPU machines from independent hosts. Every VM gets one NVIDIA GPU, on the cheapest
+verified on-demand machine that fits the size. Add an API key from
+[cloud.vast.ai/manage-keys](https://cloud.vast.ai/manage-keys/), and optionally pick a GPU model.
+
+- **Cost:** about $0.06 to $0.11 an hour awake, billed per second from prepaid credit. A sleeping VM
+  pays only for its disk, about $0.20 per GB a month. A GPU model you pick costs more. If VM Bridge is
+  down, a VM stops itself after an hour with no SSH connection.
+- **Access:** VM Bridge reaches each VM over SSH, and T3 and OpenCode through SSH tunnels, so no ports
+  are open to the internet. It needs the `ssh` command, so Vast.ai does not work on Cloudflare Workers.
+- **Limits:** a sleeping VM wakes only if its host's GPU is still free. Hosts can go offline, and each
+  sets an end date on its machines (VM Bridge picks ones with at least 14 days left). There are no
+  snapshots, systemd or Docker.
 
 How it works: [docs/PROVIDERS.md](docs/PROVIDERS.md).
 
@@ -253,7 +270,7 @@ with other busy Durable Objects needs Workers Paid ($5 a month). It asks for two
 
 Then open the Worker's address and log in. Pair T3 Code with the same address. There is no setup
 link, local network, Tailscale or tunnel to set up: the Worker's `workers.dev` address (or a domain
-you add to it) is the only one. To change the password, change the secret under the Worker's
+you add to it) is the only one. Vast.ai does not work on Workers, because it needs the `ssh` command. To change the password, change the secret under the Worker's
 **Settings** in Cloudflare; that also logs everyone out.
 
 There is no machine to read skills or `AGENTS.md` from, so upload skills and paste instructions under
