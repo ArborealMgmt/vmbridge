@@ -826,6 +826,8 @@ export class Fleet extends EventEmitter<FleetEvents> {
       // Nothing may wait between this check and taking the backend away, or new work could start on a closing socket.
       if (idle && this.leased(vmId)) return;
       this.backends.delete(vmId);
+      // Not ready from here, so a wake asked for while the sleep finishes waits for it and wakes the VM again.
+      this.prepared.delete(vmId);
       // Before the socket closes, so streams it ends see a VM going to sleep rather than a dropped connection.
       this.setState(vmId, "sleeping");
       await backend?.close();

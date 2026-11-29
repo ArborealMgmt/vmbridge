@@ -897,6 +897,20 @@ describe("idle sleep", () => {
     expect(events).toEqual(["create", "wake", "sleep", "wake"]);
   });
 
+  test("a VM going to sleep is no longer ready, so a wake asked for then is not taken as activity", async () => {
+    const { fleet, store } = setup();
+    const vm = await fleet.create();
+    await fleet.ensure(vm.id);
+    expect(fleet.machineReady(vm.id)).toBe(true);
+    const readyWhileSleeping: boolean[] = [];
+    fleet.on("changed", () => {
+      if (store.vm(vm.id)?.state === "sleeping") readyWhileSleeping.push(fleet.machineReady(vm.id));
+    });
+    await fleet.sleep(vm.id);
+    expect(readyWhileSleeping.length).toBeGreaterThan(0);
+    expect(readyWhileSleeping).not.toContain(true);
+  });
+
   test("streams the sleep ends see a sleeping VM, so T3 subscriptions stay open", async () => {
     const { fleet, store } = setup();
     const vm = await fleet.create();
