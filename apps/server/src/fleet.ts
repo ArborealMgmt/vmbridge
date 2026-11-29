@@ -112,7 +112,7 @@ export interface ThreadPlacement {
 
 /**
  * Owns every VM: creating, waking, connecting to its T3 server, cloning its project, and sleeping.
- * A VM holds one project, and a busy project gets more VMs (see `placeThread`). Each VM operation runs
+ * Projects share VMs with room, and a busy project spreads over more (see `addVm` and `placeThread`). Each VM operation runs
  * under that VM's lock, and each project's placement under the project's.
  */
 export class Fleet extends EventEmitter<FleetEvents> {
@@ -1017,7 +1017,8 @@ export class Fleet extends EventEmitter<FleetEvents> {
 
   /**
    * The VM a new top-level thread of this project runs on (see `choose`): one of the project's VMs with
-   * room, waking it if it sleeps, else a new VM like the primary, else the least loaded one with a notice.
+   * room, waking it if it sleeps, else another VM like the primary (one with room, or a new one; see `addVm`), else the
+   * least loaded one with a notice.
    * Threads already running never move. `placed` runs before the next placement for this project starts,
    * so it can count the thread toward that VM's load before T3 reports it.
    */

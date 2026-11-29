@@ -56,13 +56,14 @@ Object, so nothing has to be set up again.
 ## What each part does
 
 - **Worker**: the front door. It sends plain HTTP to HTTPS, serves the dashboard's page and hands
-  every API and T3 request to the Durable Object. It holds no state.
+  every API, T3 and OpenCode request, and Kubi watch links, to the Durable Object. It holds no state.
 - **Durable Object with SQLite**: one object is the whole bridge. Its SQLite database holds what
   `~/.vmbridge/main.db` holds on Bun. It keeps the T3 WebSockets and the connections to awake VMs
   open, and starts, sleeps and wakes VMs.
-- **Alarms**: every 15 seconds an alarm runs VM Bridge's regular jobs: putting idle VMs to sleep,
-  checking usage, trimming the activity log. Alarms survive restarts, so the jobs keep running when
-  nobody is connected.
+- **Alarms**: every 15 seconds an alarm runs the VM Bridge jobs that are due: putting idle VMs to
+  sleep and reading OpenCode sessions (every 15 seconds), VM memory and disk (every 30 seconds), Kubi
+  watch links (every 30 seconds), usage and the budget (every minute), and Codex and Boat sign-ins (every
+  hour). Alarms survive restarts, so the jobs keep running when nobody is connected.
 - **Static Assets**: the dashboard's files, served by Cloudflare without running the Worker, with
   the same security headers as the dashboard on Bun.
 - **Secrets**: the two values above. Cloudflare keeps them encrypted and never shows them again.
@@ -73,6 +74,8 @@ Object, so nothing has to be set up again.
 - One address: the Worker's `workers.dev` address, or a custom domain you add to the Worker. No
   local network, Tailscale or tunnel settings.
 - No setup link. The password comes from the secret.
+- `vb opencode` has no machine to sign itself in on, so run `vb login` once on each computer with a
+  pairing link from **Devices**.
 - No machine to read skills or `AGENTS.md` from: upload skills and paste `AGENTS.md` and `CLAUDE.md`
   under **Skills**.
 - Passwords are hashed with PBKDF2-SHA256 at 100,000 rounds, the most Workers allows, instead of
