@@ -55,7 +55,7 @@ function setup({ awake = true, wakeMs = 0, wakeWaitMs = 1_000, port = vm.port, s
   store.addProjectVm("p1", "vm1");
   store.setOpenCodePassword("p1", projectPassword);
   store.setOpenCodePassword("p2", "other-pass");
-  const calls = { place: [] as string[], wake: 0, forgot: 0, starts: 0, branch: "fix/login" as string | null };
+  const calls = { place: [] as string[], wake: 0, forgot: 0, starts: 0, touched: 0, branch: "fix/login" as string | null };
   let up = awake;
   let kept: Promise<OpenCodeServer> | undefined;
   const start = async () => {
@@ -82,7 +82,9 @@ function setup({ awake = true, wakeMs = 0, wakeWaitMs = 1_000, port = vm.port, s
     portPreview: async () => (up ? preview(port ?? 0) : null),
     openSocket,
     lease: () => () => {},
-    touch: () => {},
+    touch: () => {
+      calls.touched++;
+    },
     forgetOpenCode: (_vmId: string, server: OpenCodeServer) => {
       calls.forgot++;
       const current = kept;
@@ -298,6 +300,43 @@ describe("OpenCode gateway", () => {
     store.setOpenCodePassword("p1", "renewed-pass");
     gateway.disconnect("p1");
     expect((await waiting).status).toBe(401);
+    expect(asked).toEqual([]);
+  });
+
+  test("typing in a worktree's prompt starts waking its sleeping VM and OpenCode, answering without waiting for either", async () => {
+    const { gateway, calls, store } = setup({ awake: false, wakeMs: 300 });
+    store.setCheckout("p1", "vm1", "/workspace/app");
+    const started = performance.now();
+    const response = await send(gateway, "/opencode/p1/w/vm1/ab12cd34/vmbridge/wake", { method: "POST", headers: { authorization: basic(projectPassword) } });
+    expect(response.status).toBe(202);
+    expect(performance.now() - started).toBeLessThan(150);
+    expect(calls.wake).toBe(1);
+    await Bun.sleep(350);
+    expect(calls.starts).toBe(1);
+    expect(asked).toEqual([]);
+  });
+
+  test("typing on an awake VM counts as activity and wakes nothing", async () => {
+    const { gateway, calls, store } = setup();
+    store.setCheckout("p1", "vm1", "/workspace/app");
+    const response = await send(gateway, "/opencode/p1/w/vm1/ab12cd34/vmbridge/wake", { method: "POST", headers: { authorization: basic(projectPassword) } });
+    expect(response.status).toBe(202);
+    expect(calls.touched).toBe(1);
+    expect(calls.wake).toBe(0);
+    expect(asked).toEqual([]);
+  });
+
+  test("a wake needs the project's password, a POST, and a worktree on one of the project's VMs", async () => {
+    const { gateway, calls, store } = setup({ awake: false });
+    store.setCheckout("p1", "vm1", "/workspace/app");
+    store.insertVm({ id: "vm2", provider: "kubi", name: "vm2", size: "medium", state: "sleeping", createdAt: 0 });
+    const wake = async (path: string, init: RequestInit = { method: "POST", headers: { authorization: basic(projectPassword) } }) =>
+      (await send(gateway, path, init)).status;
+    expect(await wake("/opencode/p1/w/vm1/ab12cd34/vmbridge/wake", { method: "POST", headers: { authorization: basic("other-pass") } })).toBe(401);
+    expect(await wake("/opencode/p1/w/vm1/ab12cd34/vmbridge/wake", { headers: { authorization: basic(projectPassword) } })).toBe(404);
+    expect(await wake("/opencode/p1/w/vm2/ab12cd34/vmbridge/wake")).toBe(404);
+    expect(await wake("/opencode/p1/vmbridge/wake")).toBe(404);
+    expect(calls.wake).toBe(0);
     expect(asked).toEqual([]);
   });
 

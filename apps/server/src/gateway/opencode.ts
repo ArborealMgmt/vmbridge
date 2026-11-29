@@ -84,6 +84,11 @@ const statusPath = "/vmbridge/status";
  */
 const statusHoldMs = 45_000;
 /**
+ * `vmbridge opencode`'s plugin posts here, at a worktree's address, as the user types a prompt. A sleeping VM starts
+ * waking then, so it is up, or nearly, by the time the prompt is sent. On an awake VM, typing counts as activity.
+ */
+const wakePath = "/vmbridge/wake";
+/**
  * A port on a worktree's VM, at the worktree's address, and the path to ask there. VM Bridge relays it through the
  * provider's preview of that port, holding the preview's credentials, so the sidebar can open a dev server here.
  */
@@ -441,6 +446,15 @@ export class OpenCodeGateway {
       const checkout = project.vms.find((entry) => entry.vmId === target.worktree!.vmId)?.checkoutPath;
       if (!checkout) return notFound();
       folder = worktreePath(checkout, target.worktree.name);
+    }
+    if (pathname === wakePath) {
+      if (!target.worktree || !signedIn || request.method !== "POST") return notFound();
+      const vmId = target.worktree.vmId;
+      seen.vmId = vmId;
+      // Not awaited: the prompt that follows waits for the wake, and reports it if it fails.
+      if (this.fleet.machineReady(vmId)) this.touch(vmId);
+      else void this.wakeVm(vmId).catch(() => {});
+      return new Response(null, { status: 202, headers: { "cache-control": "no-store" } });
     }
     const known = target.worktree?.vmId ?? primaryVm(project)?.vmId;
     const events = request.method === "GET" && pathname === "/api/event";

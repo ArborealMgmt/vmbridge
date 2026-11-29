@@ -1,6 +1,7 @@
 // A section in OpenCode's sidebar naming where a `vmbridge opencode` session runs: the repository, the branch its
 // worktree is on now and how far it is from its base, that branch's pull request with its checks and review, the VM and
-// whether it sleeps, and links to dev servers started in the worktree. It is an OpenCode 2 terminal plugin, which
+// whether it sleeps, and links to dev servers started in the worktree. Typing a prompt also starts a sleeping VM
+// waking before the prompt is sent. It is an OpenCode 2 terminal plugin, which
 // `vmbridge opencode` passes to the app it starts, so the user's own OpenCode setup is left as it is.
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
@@ -24,6 +25,7 @@ export interface SidebarOptions {
  * It is JavaScript in a string, with no backticks or interpolation, so it is written out as it reads here.
  */
 const plugin = `import { Plugin } from "@opencode/plugin/tui"
+import { useKeyboard } from "@opentui/solid"
 import { createEffect, createMemo, createSignal, For, on, onCleanup, Show } from "solid-js"
 
 const opener = process.platform === "darwin" ? ["open"] : process.platform === "win32" ? ["rundll32", "url.dll,FileProtocolHandler"] : ["xdg-open"]
@@ -147,6 +149,25 @@ function forward(base, ports) {
 
 const token = btoa("opencode:" + (process.env.OPENCODE_PASSWORD ?? ""))
 
+const wakeEveryMs = 30_000
+
+/**
+ * Typing starts a sleeping VM waking, so it is up, or nearly, by the time the prompt is sent, and on an awake VM it
+ * counts as activity. Only printable keys count, at most once every 30 seconds. It renders nothing.
+ */
+function WakeOnTyping(props) {
+  let last = 0
+  useKeyboard((key) => {
+    const code = key.sequence?.length === 1 ? key.sequence.charCodeAt(0) : 0
+    if (key.eventType === "release" || key.ctrl || key.meta || code < 32 || code === 127) return
+    const now = Date.now()
+    if (now - last < wakeEveryMs) return
+    last = now
+    fetch(props.url, { method: "POST", headers: { authorization: "Basic " + token }, signal: AbortSignal.timeout(10_000) }).catch(() => {})
+  })
+  return null
+}
+
 function Section(props) {
   const { context, options } = props
   const theme = context.theme
@@ -250,6 +271,9 @@ export default Plugin.define({
       prepend: "sidebar.content",
       render: (props) => <Section context={context} options={options} sessionID={props.sessionID} />,
     })
+    // The whole app, not the sidebar, which a new session's first screen does not show.
+    const wake = options.status.slice(0, -"/vmbridge/status".length) + "/vmbridge/wake"
+    context.ui.slot({ append: "app", render: () => <WakeOnTyping url={wake} /> })
   },
 })
 `;
