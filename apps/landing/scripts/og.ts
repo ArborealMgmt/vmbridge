@@ -16,9 +16,10 @@ const logo = publicFile("/logo.svg").toString();
 const fonts = `<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Mona+Sans:wght@400;600&family=Fragment+Mono&display=block">`;
 
 const vms = [
-  { provider: providers[0], name: "api-server", asleep: false },
-  { provider: providers[1], name: "web-app", asleep: true },
-  { provider: providers[2], name: "docs", asleep: false },
+  // Repositories share VMs, so a card names every repository on its VM.
+  { provider: providers[0], name: "api, web", asleep: false },
+  { provider: providers[1], name: "docs", asleep: true },
+  { provider: providers[2], name: "app, cli", asleep: false },
 ];
 
 /** Same palette as globals.css. The text column and the VM cards sit 80px or more from every edge. */
@@ -48,7 +49,7 @@ const card = (width: number, height: number) => `<style>
 <main>
   <div class="text">
     <div class="brand">${logo}VM Bridge</div>
-    <h1>Every T3 Code project gets its own cloud computer</h1>
+    <h1>T3 Code and OpenCode agents on cloud VMs</h1>
     <p>Open source. Runs on macOS and Linux.</p>
   </div>
   <div class="vms">

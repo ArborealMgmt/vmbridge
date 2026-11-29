@@ -10,13 +10,15 @@ import { Tabs, TabsContent, TabsIndicator, TabsList, TabsTrigger } from "./ui/ta
 const shots = [
   { id: "canvas", src: "/shots/desktop-canvas.png" },
   { id: "logs", src: "/shots/desktop-logs.png" },
-  { id: "setup", src: "/shots/desktop-setup-provider.png" },
-  { id: "devices", src: "/shots/desktop-devices.png" },
+  { id: "usage", src: "/shots/desktop-usage.png" },
+  { id: "settings", src: "/shots/desktop-settings.png" },
 ] as const;
 
 const phoneShots: Partial<Record<ShotId, string>> = {
   canvas: "/shots/phone-canvas.png",
   logs: "/shots/phone-logs.png",
+  usage: "/shots/phone-usage.png",
+  settings: "/shots/phone-settings.png",
 };
 
 type ShotId = (typeof shots)[number]["id"];

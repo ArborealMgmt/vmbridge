@@ -11,7 +11,10 @@ export interface Provider {
   color: string;
   sleep: string;
   wake: string;
+  /** Small, medium and large, as the dashboard offers them. */
   sizes: [string, string, string];
+  /** Used for new VMs unless Settings picks a size. From each driver in apps/server/src/providers. */
+  defaultSize: "small" | "medium";
   reach: string;
   safetyNet: string;
   /** Measured on fresh VMs in live runs. Missing when not measured yet. */
@@ -29,6 +32,7 @@ export const providers: Provider[] = [
     sleep: "Pause, memory kept",
     wake: "Resume",
     sizes: ["1 vCPU, 4 GB", "2 vCPU, 8 GB", "4 vCPU, 16 GB"],
+    defaultSize: "medium",
     reach: "Public proxy",
     safetyNet: "Suspends after 60 min idle",
     measured: { ready: "22 to 24 s", wakeSeconds: [6, 11], browseMs: 160 },
@@ -43,6 +47,7 @@ export const providers: Provider[] = [
     sleep: "Pause, memory kept",
     wake: "Resume",
     sizes: ["2 vCPU, 4 GB", "4 vCPU, 8 GB", "8 vCPU, 16 GB"],
+    defaultSize: "medium",
     reach: "Published port",
     safetyNet: "Suspends after 30 min idle",
     measured: { ready: "22 s", wakeSeconds: [10.5, 10.5], browseMs: 229 },
@@ -57,6 +62,7 @@ export const providers: Provider[] = [
     sleep: "Stop, files kept",
     wake: "Start",
     sizes: ["1 vCPU, 1 GB", "2 vCPU, 4 GB", "4 vCPU, 8 GB"],
+    defaultSize: "medium",
     reach: "Private preview with a token header",
     safetyNet: "Stops after 60 min without traffic",
     measured: { ready: "16 to 19 s", wakeSeconds: [10, 11], browseMs: 156 },
@@ -71,6 +77,7 @@ export const providers: Provider[] = [
     sleep: "Stop, disk kept",
     wake: "Resume",
     sizes: ["2 vCPU, 4 GB", "4 vCPU, 8 GB", "8 vCPU, 16 GB"],
+    defaultSize: "small",
     reach: "Preview host with a cookie",
     safetyNet: "Stops 12 h after start",
   },
@@ -84,6 +91,7 @@ export const providers: Provider[] = [
     sleep: "Checkpoint, then remove",
     wake: "New VM from the checkpoint",
     sizes: ["1 vCPU, 2 GB", "2 vCPU, 4 GB", "4 vCPU, 8 GB"],
+    defaultSize: "medium",
     reach: "Public domain",
     safetyNet: "None",
     measured: { ready: "57 s", wakeSeconds: [45, 45], browseMs: 211 },
@@ -98,6 +106,7 @@ export const providers: Provider[] = [
     sleep: "Pause, memory kept",
     wake: "Resume",
     sizes: ["2 vCPU, 2 GB", "4 vCPU, 4 GB", "8 vCPU, 8 GB"],
+    defaultSize: "medium",
     reach: "Public URL",
     safetyNet: "Pauses 60 min after start, pushed back while agents work",
     measured: { ready: "95 s", wakeSeconds: [16, 16], browseMs: 278 },
@@ -112,6 +121,7 @@ export const providers: Provider[] = [
     sleep: "Pause, memory kept",
     wake: "Resume",
     sizes: ["4 vCPU, 8 GB", "4 vCPU, 8 GB", "4 vCPU, 8 GB"],
+    defaultSize: "medium",
     reach: "Public domain",
     safetyNet: "Pauses after 60 min without traffic",
     measured: { ready: "60 to 61 s", wakeSeconds: [8, 8], browseMs: 218 },
@@ -126,6 +136,7 @@ export const providers: Provider[] = [
     sleep: "Pause, memory kept",
     wake: "Resume",
     sizes: ["2 vCPU, 4 GB", "2 vCPU, 4 GB", "2 vCPU, 4 GB"],
+    defaultSize: "medium",
     reach: "Private preview with a token header",
     safetyNet: "Pauses after 12 h awake",
     measured: { ready: "55 s", wakeSeconds: [16, 16], browseMs: 320 },
@@ -140,6 +151,7 @@ export const providers: Provider[] = [
     sleep: "Stop, disk kept",
     wake: "Start (a reboot)",
     sizes: ["4 vCPU, 8 GB", "4 vCPU, 8 GB", "4 vCPU, 8 GB"],
+    defaultSize: "medium",
     reach: "Private port with a token header",
     safetyNet: "None",
   },
@@ -151,11 +163,15 @@ export const deployToCloudflare = `https://deploy.workers.cloudflare.com/?url=${
 export const install = `curl -fsSL https://raw.githubusercontent.com/vkpdeveloper/vmbridge/main/install.sh | sh`;
 
 export const commands = [
-  { command: "vmbridge", args: "[run] [--host 0.0.0.0] [--port 3774]", does: "Start in this terminal" },
+  { command: "vmbridge", args: "[run] [--host <address>] [--port 3774]", does: "Start in this terminal" },
   { command: "vmbridge stop", args: "", does: "Stop, including the background service" },
   { command: "vmbridge service install", args: "[--host] [--port]", does: "Run in the background at login (launchd or systemd)" },
   { command: "vmbridge service uninstall", args: "", does: "Remove the background service" },
   { command: "vmbridge password", args: "", does: "Set a new dashboard password" },
+  { command: "vmbridge update", args: "[--check]", does: "Install the latest release and restart the background service" },
+  { command: "vmbridge opencode", args: "[--branch <name>]", does: "Open OpenCode here, working in a new worktree on a VM" },
+  { command: "vmbridge opencode resume", args: "[<id>]", does: "Open a worktree again, in its last session" },
+  { command: "vmbridge login", args: "<pairing link>", does: "Sign in to VM Bridge on another computer" },
 ];
 
 /** The agent CLIs VM Bridge installs on every VM. */
@@ -170,12 +186,13 @@ export const stepLogs: string[][] = [
   ["$ vmbridge", "VM Bridge 1.1.27 is running.", "  This machine         http://127.0.0.1:3774/dashboard"],
   ["Provider boxd connected", "Size: 2 vCPU, 8 GB", "Sleep after 5 idle minutes"],
   ['Pairing link "MacBook" created', "MacBook paired", "iPhone paired"],
-  ["Creating a VM for Hello-World", "Installing T3, Codex and Claude", "vm-df9bca ready on boxd", "Cloned Hello-World"],
+  ["Using vm-df9bca", "Cloning the repository", "Registering the project with T3"],
 ];
 
 /**
  * What each command in `commands` really prints, index-matched. Every output line is copied from
- * apps/cli/src/index.ts and apps/cli/src/service.ts, on macOS with home /Users/you.
+ * apps/cli/src (index.ts, service.ts, update.ts, opencode.ts and the launch and worktree views), on macOS
+ * with home /Users/you. `vmbridge opencode` prints its last line once OpenCode closes.
  */
 export const cliScripts: string[][] = [
   [
@@ -183,9 +200,10 @@ export const cliScripts: string[][] = [
     "VM Bridge 1.1.27 is running.",
     "",
     "  This machine         http://127.0.0.1:3774/dashboard",
-    "  Local network (en0)  http://192.168.1.20:3774/dashboard",
     "  Tailscale IP         http://100.101.102.103:3774/dashboard",
     "  Tailscale name       http://your-mac.your-tailnet.ts.net:3774/dashboard",
+    "",
+    "  Devices on your local network can't connect. Turn it on in Settings > Addresses, or start with --host 0.0.0.0.",
     "",
     "  Turn on Tailscale HTTPS in the dashboard settings for an https:// address.",
     "",
@@ -204,6 +222,23 @@ export const cliScripts: string[][] = [
     "Type it again: ********",
     "Password saved.",
   ],
+  ["$ vmbridge update", "VM Bridge 1.1.27 is up to date."],
+  [
+    "$ vmbridge opencode",
+    "  ✓ Ready in 1.5s   opencode/18eb61dc from main on vm-df9bca",
+    "    Finding a VM for my-app 0.0s · Making a worktree 1.5s",
+    "    Starting OpenCode 0.0s",
+    "",
+    "Cleaning up opencode/18eb61dc in the background. If it has work, `vb opencode resume 18eb61dc` opens it again.",
+  ],
+  [
+    "$ vmbridge opencode resume",
+    "Worktrees of my-app, last used first:",
+    "  18eb61dc  opencode/18eb61dc  #42 open  vm-df9bca ● running  5m ago  Add rate limiting to the login route",
+    "  7c21a9e4  opencode/7c21a9e4  vm-a83e1f ○ asleep  2d ago  Why is the orders query slow?",
+    "Open one with: vb opencode resume <id>",
+  ],
+  ["$ vmbridge login", "Usage: vmbridge login <pairing link>. Make the link in the dashboard, under Devices."],
 ];
 
 /** The hero terminal plays the full `vmbridge` startup output. */
@@ -241,12 +276,17 @@ export const faq = [
   {
     question: "What is VM Bridge?",
     answer:
-      "VM Bridge is a free, open source server that runs T3 Code agents on cloud VMs. You pair T3 Code with it once, and it gives each project its own VM (and more when the project gets busy), puts idle VMs to sleep and wakes them when you send a message.",
+      "VM Bridge is a free, open source server that runs T3 Code and OpenCode agents on cloud VMs from your own provider. Repositories share VMs that have room, and VM Bridge makes a new VM only when none does. Idle VMs sleep and wake when you send a message.",
   },
   {
     question: "Does VM Bridge work with T3 Code?",
     answer:
-      "Yes. VM Bridge is built for T3 Code and needs no changes to the app. You add it in T3 Code as a remote environment with a pairing link, and T3 Code sees it as one T3 server.",
+      "Yes. VM Bridge needs no changes to T3 Code. You add it in T3 Code as a remote environment with a pairing link, and T3 Code sees it as one T3 server.",
+  },
+  {
+    question: "Does VM Bridge work with OpenCode?",
+    answer:
+      "Yes. Run `vb opencode` in a repository and OpenCode opens in your terminal while the agent works in a new worktree on a VM. Close it and the worktree goes unless it holds work you have not pushed, and `vb opencode resume` opens one again. You can also connect any OpenCode app to a repository from the dashboard.",
   },
   {
     question: "Which cloud providers does VM Bridge support?",
@@ -271,7 +311,7 @@ export const faq = [
   {
     question: "Do my CLAUDE.md and AGENTS.md reach the VMs?",
     answer:
-      "If you want them to. The AGENTS.md tab of the Skills page lists the global files for Claude Code, Codex and OpenCode found on the machine that runs VM Bridge. Switch one on and every VM gets it where that agent reads it, and edits follow on their own. A file a VM already had is left alone.",
+      "If you want them to. The Instructions tab of the Skills page lists the global files for Claude Code, Codex and OpenCode found on the machine that runs VM Bridge. Switch one on and every VM gets it where that agent reads it, and edits follow on their own. A file a VM already had is left alone.",
   },
   {
     question: "How much does VM Bridge cost?",
@@ -281,17 +321,17 @@ export const faq = [
   {
     question: "Does VM Bridge run on Windows?",
     answer:
-      "No. VM Bridge runs on macOS and Linux. T3 Code on your other devices connects to it over your local network, Tailscale or Cloudflare Tunnel.",
+      "No. VM Bridge runs on macOS and Linux. T3 Code and OpenCode on your other devices connect to it over Tailscale, your local network or Cloudflare Tunnel.",
   },
   {
-    question: "What happens when I run many threads in one project?",
+    question: "Does each repository get its own VM?",
     answer:
-      "Each new thread goes to one of the project's VMs that has room: fewer than 2 running turns per vCPU, under 80% of its memory used and 3 GB of disk free. When none has room, VM Bridge adds another VM like the first, up to 4 per project, and puts the thread there. If the provider refuses, the thread runs on the least loaded VM and says it may be slow. Running threads never move, and extra VMs sleep when idle like any other.",
+      "No. A repository goes on an existing VM of the provider and size it uses when that VM has room: fewer than 2 running turns per vCPU, under 80% of its memory used and 3 GB of disk free. VM Bridge makes a new VM only when none has room. A busy repository spreads over up to 4 VMs, and each new thread goes to the least loaded one with room. If no VM can be added, the thread runs on the least loaded VM and says it may be slow. Running threads never move.",
   },
   {
     question: "How do sleep and wake work?",
     answer:
-      "A VM goes to sleep after it has been idle for a set time, 5 minutes by default, with no agent turn running. When you send a message in one of its threads, VM Bridge wakes the VM and then delivers the message. Waking takes about 6 to 21 seconds on most providers and about a minute on Railway.",
+      "A VM goes to sleep after it has been idle for a set time, 5 minutes by default, with no agent turn or OpenCode agent running. When you send a message in one of its threads, or a prompt from OpenCode, VM Bridge wakes the VM and then delivers it. Waking takes about 6 to 16 seconds on most providers and about 45 seconds on Railway.",
   },
   {
     question: "Where are my data and keys stored?",
@@ -300,7 +340,7 @@ export const faq = [
   },
   {
     question: "How do I install VM Bridge?",
-    answer: `On macOS or Linux, run \`${install}\`. Then run \`vmbridge\` and open the setup link it prints to choose a password, add a provider and sign in your agents. Pair T3 Code from the dashboard.`,
+    answer: `On macOS or Linux, run \`${install}\`. Then run \`vmbridge\` and open the setup link it prints to choose a password, add a provider and sign in your agents. Pair T3 Code from the dashboard, or run \`vb opencode\` in a repository.`,
   },
 ];
 

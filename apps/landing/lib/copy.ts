@@ -6,19 +6,19 @@
 export const copy = {
   meta: {
     /** 60 */
-    title: "VM Bridge: T3 Code agents on cloud VMs",
+    title: "VM Bridge: T3 Code and OpenCode agents on cloud VMs",
     /** 160 */
     description:
-      "Pair an unchanged T3 Code client once. VM Bridge runs one cloud VM per project, sleeps idle VMs, and wakes them when you send a message.",
+      "Run T3 Code and OpenCode agents on VMs from your own provider. Repositories share VMs with room, and idle VMs sleep until your next message.",
   },
 
-  nav: { how: "Setup", providers: "Providers", docs: "Docs", github: "GitHub" },
+  nav: { how: "Setup", opencode: "OpenCode", providers: "Providers", docs: "Docs", github: "GitHub" },
 
   hero: {
     /** 48. One line on desktop, two on a phone. */
-    title: "Every T3 Code project gets its own cloud VM",
+    title: "T3 Code and OpenCode agents on cloud VMs",
     /** 150. What it does and why it matters, in one or two sentences. */
-    body: "Pair an unchanged T3 Code client once. VM Bridge creates VMs on your provider, sleeps them when idle, and wakes them when you send a message.",
+    body: "Pair T3 Code once, or run vb opencode in a repository. The agents work on VMs from your provider, which sleep when idle and wake on your next message.",
     /** 20 */
     cloudflare: "Deploy to Cloudflare",
     /** 40. Sits under the diagram, which visitors can click. */
@@ -48,21 +48,38 @@ export const copy = {
     items: [
       {
         title: "Run VM Bridge",
-        body: "First run asks for a dashboard password. VM Bridge stores state in ~/.vmbridge, listens on port 3774, and serves /dashboard.",
+        body: "Run vmbridge and open the setup link it prints to choose a dashboard password. It keeps its data in ~/.vmbridge and serves /dashboard on port 3774.",
       },
       {
         title: "Choose a provider",
-        body: "Add a key for boxd, Instabox, Daytona and five more. Then connect GitHub, add agent sign-ins, and set the VM size and idle timeout.",
+        body: "Add a key for boxd, Instabox, Daytona or six more. Then connect GitHub, sign in your agents, and set the VM size and idle timeout.",
       },
       {
-        title: "Pair T3 Code",
-        body: "Create a single-use pairing link under Settings, Devices and paste it into T3 Code as a remote environment. Each device gets its own token.",
+        title: "Pair T3 Code or OpenCode",
+        body: "Paste a pairing link from Settings, Devices into T3 Code as a remote environment, or run vb opencode in a repository. Each device gets its own token.",
       },
       {
-        title: "Open a project",
-        body: "VM Bridge creates a VM for the repository, installs Node, T3, Codex, Claude Code, and OpenCode, starts the T3 server, and clones the project.",
+        title: "Open a repository",
+        body: "VM Bridge clones it onto a VM with room, or makes a new VM with T3, Codex, Claude Code and OpenCode when none has room.",
       },
     ],
+  },
+
+  /** `vb opencode` on the home page, beside a frame of a real session. */
+  openCodeHome: {
+    /** 40 */
+    title: "OpenCode here, the agent on a VM",
+    /** 160 */
+    body: "Run vb opencode in a repository. OpenCode opens in your terminal, and the agent works in its own worktree on a VM.",
+    /** Each 110. */
+    points: [
+      "The sidebar shows the branch, its pull request with checks and review, and the VM it runs on.",
+      "Dev servers the agent starts on the VM open on localhost.",
+      "An idle VM sleeps, and your next prompt wakes it.",
+      "Close OpenCode and the worktree goes, unless it holds unpushed work. vb opencode resume opens it again.",
+    ],
+    /** 120 */
+    alt: "OpenCode in a terminal, with the VM Bridge sidebar showing the repository, branch, VM and its state",
   },
 
   /** The life of one VM, drawn as a timeline with four states. */
@@ -70,13 +87,13 @@ export const copy = {
     /** 40 */
     title: "Awake only when in use",
     /** 160 */
-    body: "VM Bridge tracks open clients, running turns, and pending approvals. When a VM sits idle, it saves the threads and puts the VM to sleep.",
+    body: "VM Bridge tracks open clients, running turns, pending approvals and OpenCode agents. When a VM sits idle, it saves the threads and puts the VM to sleep.",
     /** Each name 10, each body 110. */
     states: [
       { name: "Online", body: "The VM is running and connected to VM Bridge. Agents handle turns and stream replies back to T3 Code." },
-      { name: "Idle", body: "No device is active and no turn, approval, or automation is waiting. The 5-minute default timer starts." },
+      { name: "Idle", body: "Nothing uses it: no turn, approval, automation or OpenCode agent. The 5-minute default timer starts." },
       { name: "Asleep", body: "VM Bridge saves each thread and pauses, stops, or checkpoints the VM. Threads stay readable in T3 Code." },
-      { name: "Waking", body: "Send a message and VM Bridge brings the VM back with your files intact, then delivers the message." },
+      { name: "Waking", body: "Send a message or an OpenCode prompt and VM Bridge brings the VM back with your files, then delivers it." },
     ],
   },
 
@@ -119,7 +136,7 @@ export const copy = {
     /** Each 90. One line under the log per kind of request. */
     notes: {
       bridge: "Config, the project list, and sleeping threads come from VM Bridge in about 1 ms.",
-      vm: "Messages, file browsing, and Git status go to the project's VM, about 160 to 320 ms away.",
+      vm: "Messages, file browsing, and Git status go to the thread's VM, about 160 to 320 ms away.",
     },
   },
 
@@ -136,29 +153,29 @@ export const copy = {
     /** 40 */
     title: "A web dashboard behind one password",
     /** 150 */
-    body: "Inspect VMs, request logs, and devices at /dashboard. The API never returns saved secrets, and logs never store message text or tokens.",
+    body: "Inspect VMs, request logs, and spending at /dashboard. The API never returns saved secrets, and logs never store message text or tokens.",
     /** Each label 10, each caption 90. */
     tabs: {
-      canvas: { label: "Canvas", caption: "Paired devices, VM Bridge, and each VM with its status, size, and request rate." },
+      canvas: { label: "Canvas", caption: "Your devices, VM Bridge, and each VM with the repositories on it and its state." },
       logs: { label: "Logs", caption: "Filterable stream of every call, its source, and how long it took." },
-      setup: { label: "Setup", caption: "Pick the active provider, replace its API key, and manage GitHub and agent sign-ins." },
-      devices: { label: "Devices", caption: "Create 15-minute pairing links, see connected devices, and remove any device." },
+      usage: { label: "Usage", caption: "Estimated spend per provider and VM, hours awake and asleep, and a monthly budget." },
+      settings: { label: "Settings", caption: "VM size, idle timeout, repositories, environment variables, devices and addresses." },
     },
   },
 
   /** The command reference: a static list beside one live terminal. */
   cli: {
     /** 40 */
-    title: "Five commands",
+    title: "Nine commands",
     /** 150 */
-    body: "Run VM Bridge in a terminal or as a login service via launchd or systemd. It listens on 0.0.0.0 by default for LAN and Tailscale access.",
+    body: "Run VM Bridge in a terminal or as a login service. It answers on this machine and Tailscale, and on your local network once you turn it on.",
   },
 
   install: {
     /** 40 */
     title: "One executable for macOS and Linux",
     /** 110 */
-    body: "One command puts the server, dashboard, and CLI in ~/.local/bin. Run it again to update.",
+    body: "One command puts the server, dashboard, and CLI in ~/.local/bin. vmbridge update installs new releases.",
     /** 20 */
     docs: "Read the docs",
   },
@@ -169,7 +186,7 @@ export const copy = {
     /** 30 */
     title: "How VM Bridge works",
     /** 160 */
-    body: "Install it, add a provider and pair T3 Code. Then how requests reach a VM, when VMs sleep and wake, and where your keys and data live.",
+    body: "Install it, add a provider, then pair T3 Code or run vb opencode. How work reaches a VM, when VMs sleep and wake, and where your keys live.",
     faq: "Read the FAQ",
     issue: "Open an issue",
     stuck: "Still stuck?",
@@ -188,7 +205,8 @@ export const copy = {
       "Add an OpenCode API key in Accounts first. OpenCode on the VMs uses its models.",
       "It needs OpenCode 2 on this computer: npm install -g @opencode/cli.",
       "Each run gets its own worktree on a new opencode/ branch, from your current branch if origin has it, else the default branch. --branch picks another.",
-      "When you close OpenCode, the worktree goes, unless it has changes or commits that are not pushed.",
+      "OpenCode's sidebar shows the repository, the branch and how far it is from the default branch, its pull request with checks and review, and the VM with its state. Dev servers the agent starts on the VM open on localhost here.",
+      "When you close OpenCode, VM Bridge removes the worktree in the background, unless it has uncommitted or untracked files, commits that are not pushed, or an OpenCode agent still working. A worktree on a sleeping VM stays too.",
       "vb opencode resume lists the worktrees still on the VMs, last used first, with each one's branch, pull request and whether its VM is running, without waking any. Pick one and OpenCode opens on its VM, in the session you last prompted there.",
       "On the computer VM Bridge runs on, it signs itself in. On another, run vb login once with a pairing link from Devices.",
       "vb is a short name for vmbridge.",
@@ -205,8 +223,9 @@ export const copy = {
     /** With an example of the address the dashboard shows. */
     command: "opencode --server https://bridge.example.com/opencode/my-project",
     notes: [
-      "The first request wakes the VM.",
+      "A sleeping VM wakes on the first request, so a prompt in OpenCode wakes it.",
       "Agents keep running after OpenCode closes. The VM sleeps once no OpenCode agent is running and nothing has used it for the idle time.",
+      "The dashboard lists each VM's OpenCode sessions beside its T3 Code threads.",
       "Each QR code works once, for 10 minutes. The QR code appears only when VM Bridge has an address other devices can reach.",
       "New password, in the same dialog, signs out every OpenCode client of that project.",
       "OpenCode uses only the OpenCode key. Codex and Claude sign-ins stay with T3 Code.",
@@ -252,6 +271,10 @@ export const copy = {
       ["vmbridge service install", "run at login"],
       ["vmbridge service uninstall", "drop service"],
       ["vmbridge password", "new dashboard password"],
+      ["vmbridge update", "install latest release"],
+      ["vmbridge opencode", "open OpenCode on a VM"],
+      ["vmbridge opencode resume", "reopen a worktree"],
+      ["vmbridge login", "sign in to a bridge"],
       ["help", "list commands"],
       ["sleep", "put page to sleep"],
       ["wake", "wake the page"],
@@ -261,7 +284,7 @@ export const copy = {
 
   footer: {
     /** 60 */
-    line: "VM Bridge runs T3 Code agents on cloud VMs.",
+    line: "VM Bridge runs T3 Code and OpenCode agents on cloud VMs.",
     /** 20. Before " · v{site.version}". */
     license: "MIT license",
     /** The two link-column labels. */
@@ -270,6 +293,7 @@ export const copy = {
     /** Link texts in the two columns. */
     links: {
       setup: "Setup",
+      opencode: "OpenCode",
       sleepWake: "Sleep and wake",
       providers: "Providers",
       dashboard: "Dashboard",

@@ -15,7 +15,7 @@ const pillItems = commands.map((c) => ({
 }));
 
 /**
- * The vmbridge command reference: a static list of the five commands on the left and
+ * The vmbridge command reference: a static list of the commands on the left and
  * one fixed-height live terminal on the right. Picking a row runs that command in the
  * terminal; typing a known command there marks its row active. Nothing expands, so the
  * section height never changes between selections.

@@ -12,15 +12,17 @@ type VmState = "online" | "asleep" | "waking";
 
 interface Vm {
   id: "a" | "b" | "c";
-  project: string;
+  name: string;
+  /** Repositories share a VM while it has room. */
+  repos: string[];
   providerId: ProviderId;
   state: VmState;
 }
 
 const initialVms: Vm[] = [
-  { id: "a", project: "api-server", providerId: "boxd", state: "online" },
-  { id: "b", project: "web-app", providerId: "instabox", state: "asleep" },
-  { id: "c", project: "docs", providerId: "daytona", state: "online" },
+  { id: "a", name: "vm-df9bca", repos: ["api", "web"], providerId: "boxd", state: "online" },
+  { id: "b", name: "vm-a83e1f", repos: ["docs"], providerId: "instabox", state: "asleep" },
+  { id: "c", name: "vm-23614e", repos: ["app", "cli", "infra"], providerId: "daytona", state: "online" },
 ];
 
 /** The ids cover every provider, so the fallback is never taken. */
@@ -156,7 +158,7 @@ export const stateDot: Record<VmState, string> = {
 };
 
 /**
- * One project VM. Clicking sleeps an online VM and wakes an asleep one. With JavaScript the provider stays hidden
+ * One VM and the repositories on it. Clicking sleeps an online VM and wakes an asleep one. With JavaScript the provider stays hidden
  * until `picked`, so the server's defaults never visibly swap for the random ones.
  */
 function VmNode({ vm, provider, narrow, picked, onToggle }: { vm: Vm; provider: Provider; narrow: boolean; picked: boolean; onToggle: () => void }) {
@@ -166,13 +168,13 @@ function VmNode({ vm, provider, narrow, picked, onToggle }: { vm: Vm; provider: 
     <button
       type="button"
       onClick={onToggle}
-      aria-label={`${vm.project}: ${stateLabel(vm.state)}`}
+      aria-label={`${vm.name} (${vm.repos.join(", ")}): ${stateLabel(vm.state)}`}
       className={`${narrow ? "w-full max-w-60" : "w-52"} rounded-md bg-muted p-3 text-left transition-colors duration-150 hover:bg-white/10`}
     >
       <div className="flex items-center gap-2.5">
         <ProviderLogo provider={provider} className={`size-7 rounded-md ring-white/10 transition-opacity duration-200 ${pick} ${asleep ? "opacity-50" : ""}`} />
         <div className="min-w-0 flex-1 leading-tight">
-          <div className={`truncate text-sm font-medium ${asleep ? "text-muted-foreground" : ""}`}>{vm.project}</div>
+          <div className={`truncate text-sm font-medium ${asleep ? "text-muted-foreground" : ""}`}>{vm.repos.join(", ")}</div>
           <div className={`truncate font-mono text-[13px] text-faint ${pick}`}>{provider.name}</div>
         </div>
         <div className="flex items-center gap-1.5 text-[13px] whitespace-nowrap text-muted-foreground">
@@ -186,7 +188,7 @@ function VmNode({ vm, provider, narrow, picked, onToggle }: { vm: Vm; provider: 
 
 interface LogRow {
   id: number;
-  project: string;
+  vm: string;
   state: string;
   detail: string;
   animate: boolean;
@@ -198,11 +200,11 @@ const sleepDetail = (provider: Provider) => `${provider.name}: ${provider.sleep.
 const seedRows = (vms: Vm[]): LogRow[] =>
   vms.map((vm, id) => {
     const provider = providerOf(vm.providerId);
-    return { id, project: vm.project, state: vm.state, detail: vm.state === "asleep" ? sleepDetail(provider) : provider.name, animate: false };
+    return { id, vm: vm.name, state: vm.state, detail: vm.state === "asleep" ? sleepDetail(provider) : provider.name, animate: false };
   });
 
 /**
- * The wiring diagram row: devices to VM Bridge to the project VMs, with the event log beside it.
+ * The wiring diagram row: devices to VM Bridge to the VMs, with the event log beside it.
  * `stacked` renders the single-column variant used inside the docs page's bordered box.
  * `log={false}` drops the events panel so the diagram takes the whole row.
  * `hero` fills its parent instead of using the fixed row heights, centres the diagram
@@ -247,8 +249,8 @@ export function Topology({ stacked = false, log = true, hero = false }: { stacke
   const ring = !reduced && phase !== "asleep";
   const shown = stacked ? rows.slice(-3) : rows.slice(-8);
 
-  const pushRow = (project: string, state: string, detail: string) =>
-    setRows((list) => [...list, { id: nextRow.current++, project, state, detail, animate: true }].slice(-8));
+  const pushRow = (vm: string, state: string, detail: string) =>
+    setRows((list) => [...list, { id: nextRow.current++, vm, state, detail, animate: true }].slice(-8));
 
   const toggle = (id: Vm["id"]) => {
     const vm = vms.find((v) => v.id === id);
@@ -257,15 +259,15 @@ export function Topology({ stacked = false, log = true, hero = false }: { stacke
     const setState = (state: VmState) => setVms((list) => list.map((v) => (v.id === id ? { ...v, state } : v)));
     if (vm.state === "online") {
       setState("asleep");
-      pushRow(vm.project, "asleep", sleepDetail(provider));
+      pushRow(vm.name, "asleep", sleepDetail(provider));
       return;
     }
     setState("waking");
-    pushRow(vm.project, "waking", `${provider.name}: ${provider.wake.toLowerCase()}`);
+    pushRow(vm.name, "waking", `${provider.name}: ${provider.wake.toLowerCase()}`);
     timers.current.push(
       setTimeout(() => {
         setState("online");
-        pushRow(vm.project, "online", provider.name);
+        pushRow(vm.name, "online", provider.name);
       }, 1600),
     );
   };
@@ -387,7 +389,7 @@ export function Topology({ stacked = false, log = true, hero = false }: { stacke
                   className="grid grid-cols-[auto_auto_minmax(0,1fr)] gap-x-4"
                   style={row.animate ? { animation: "rise 200ms both" } : undefined}
                 >
-                  <span className="whitespace-nowrap">{row.project}</span>
+                  <span className="whitespace-nowrap">{row.vm}</span>
                   <span className="whitespace-nowrap text-muted-foreground">{row.state}</span>
                   <span className="min-w-0 text-faint">{row.detail}</span>
                 </div>

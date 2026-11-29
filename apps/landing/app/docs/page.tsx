@@ -9,14 +9,14 @@ import { Command, CopyButton, CopyPrompt } from "@/components/CopyButton";
 import { type DocsGroup, DocsNav } from "@/components/DocsNav";
 import { Topology } from "@/components/Topology";
 import { copy } from "@/lib/copy";
-import { commands, deployToCloudflare, github, install, providers } from "@/lib/data";
+import { commands, deployToCloudflare, github, install, providers, vmLatency } from "@/lib/data";
 import { agentPrompt } from "@/lib/prompt";
 import { openGraph, site } from "@/lib/site";
 import { cloudflareButton, innerPad, primaryButton, railShell, secondaryButton } from "@/lib/styles";
 
 const title = "VM Bridge docs: install, providers, sleep and wake";
 const description =
-  "Install VM Bridge on macOS or Linux, add a cloud provider and pair T3 Code. How VMs sleep and wake, where your data lives, and fixes for common problems.";
+  "Install VM Bridge on macOS or Linux, add a cloud provider, then pair T3 Code or run vb opencode. How VMs are shared, sleep and wake, and where your data lives.";
 
 export const metadata: Metadata = {
   title: { absolute: title },
@@ -42,6 +42,7 @@ const groups: DocsGroup[] = [
     label: "How it works",
     sections: [
       { id: "flow", title: "How a request flows" },
+      { id: "placement", title: "Where repositories run" },
       { id: "sleep", title: "Sleep and wake" },
       { id: "providers", title: "Providers" },
     ],
@@ -52,7 +53,7 @@ const groups: DocsGroup[] = [
       { id: "sign-in", title: "Agent sign-ins and GitHub" },
       { id: "env", title: "Environment variables" },
       { id: "skills", title: "Skills" },
-      { id: "instructions", title: "AGENTS.md" },
+      { id: "instructions", title: "Instructions" },
     ],
   },
   {
@@ -217,16 +218,18 @@ export default function Docs() {
 
             <Section id="overview" title="Overview">
               <p>
-                VM Bridge runs <strong>T3 Code</strong> agents on cloud VMs. You pair an unchanged T3 Code app with VM Bridge once. After that, VM
-                Bridge creates, wakes and sleeps VMs on your sandbox provider, and sends each project and thread to the right one.
+                VM Bridge runs <strong>T3 Code</strong> and <strong>OpenCode</strong> agents on cloud VMs. Pair an unchanged T3 Code app with VM
+                Bridge once, or run <Code>vb opencode</Code> in a repository. VM Bridge creates, wakes and sleeps VMs on your sandbox provider, and
+                sends each repository and thread to the right one.
               </p>
               <List
                 items={[
-                  "Each project has its own VMs. Projects never share a disk, a process list or a shell. A busy project gets more than one.",
-                  "A VM sleeps after it has been idle for a set time, and wakes when you send a message.",
+                  "Repositories share VMs. A repository goes on a VM that has room, and VM Bridge makes a new VM only when none does. A busy repository spreads over up to 4 VMs.",
+                  "A VM sleeps after it has been idle for a set time, and wakes when you send a message or an OpenCode prompt.",
                   "Several providers at once: boxd, Instabox, Daytona, Boat, Railway, E2B, Freestyle, Superserve and Kubi. Pick one per repository, or let new VMs use the default.",
                   "Everything is set up from a web dashboard behind one password: provider keys, GitHub, agent sign-ins and device pairing.",
                   "T3 Code needs no changes. To the app, VM Bridge looks like a single T3 server.",
+                  "vb opencode opens OpenCode in your terminal while the agent works in its own worktree on a VM.",
                 ]}
               />
             </Section>
@@ -234,11 +237,12 @@ export default function Docs() {
             <Section id="install" title="Install">
               <p>
                 VM Bridge runs on macOS and Linux. You need an account with one of the supported providers, and T3 Code on the devices you want to
-                pair. One command installs the server, the dashboard and the command line, as one file in <Code>~/.local/bin</Code>:
+                pair, or OpenCode 2 on the computers you run <Code>vb opencode</Code> from. One command installs the server, the dashboard and the
+                command line, as one file in <Code>~/.local/bin</Code> with <Code>vb</Code> as a short name:
               </p>
               <Block>{install}</Block>
               <p>
-                Then run <Code>vmbridge</Code> and open the setup link it prints. Run the same command again to update.
+                Then run <Code>vmbridge</Code> and open the setup link it prints. To update later, run <Code>vmbridge update</Code>.
               </p>
               <p>To build from source instead, with Bun 1.4.4 or newer:</p>
               <Block>{`git clone https://github.com/vkpdeveloper/vmbridge
@@ -283,15 +287,19 @@ bun run compile        # dist/vmbridge
                 ])}
               />
               <p>
-                On first start, VM Bridge prints a one-time setup link for each address. It opens onboarding, where you choose a{" "}
-                <strong>dashboard password</strong> of at least 8 characters. On a machine with no terminal, set <Code>VMBRIDGE_PASSWORD</Code> for the
-                first start, or run <Code>vmbridge password</Code>.
+                On first start in a terminal, VM Bridge prints a one-time setup link for each address. It opens onboarding, where you choose a{" "}
+                <strong>dashboard password</strong> of at least 8 characters. The link only goes to a terminal, never to a log, so for the
+                background service set <Code>VMBRIDGE_PASSWORD</Code> for the first start, or run <Code>vmbridge password</Code>.
               </p>
               <p>
                 Data lives in <Code>~/.vmbridge</Code>. Set <Code>VMBRIDGE_HOME</Code> to move it. The background service uses launchd on macOS and
                 systemd on Linux, and writes its log to <Code>~/.vmbridge/vmbridge.log</Code>.
               </p>
               <Command text="vmbridge service install --port 3774" />
+              <p>
+                On Linux, the systemd user service runs only while you are logged in. To keep it running after you log out, run{" "}
+                <Code>loginctl enable-linger $USER</Code>.
+              </p>
             </Section>
 
             <Section id="setup" title="Set up the dashboard">
@@ -312,8 +320,9 @@ bun run compile        # dist/vmbridge
                 ]}
               />
               <p>
-                Under <strong>Settings</strong> you choose the VM size (by default the closest each provider has to 2 vCPU and 8 GB), how many
-                idle minutes before a VM sleeps (5 by default), and the T3 version to install on VMs. Under <strong>Repositories</strong> you can send a repository to a given provider and VM size.
+                Under <strong>Settings</strong>, <strong>VMs</strong> you choose the size for new VMs (by default each provider&apos;s own default,
+                listed under Providers below), how many idle minutes before a VM sleeps (5 by default), and the T3 version to install on VMs. Under{" "}
+                <strong>Repositories</strong> you can send a repository to a given provider and VM size.
               </p>
             </Section>
 
@@ -359,18 +368,16 @@ bun run compile        # dist/vmbridge
                     <strong>Answered by the bridge.</strong> Config, the project list and threads on sleeping VMs come from VM Bridge in about 1 ms.
                   </>,
                   <>
-                    <strong>Forwarded to a VM.</strong> Messages, file browsing and Git status go to the thread&apos;s VM, about 150 to 230 ms away
+                    <strong>Forwarded to a VM.</strong> Messages, file browsing and Git status go to the thread&apos;s VM, about {vmLatency} away
                     depending on the provider.
                   </>,
                   <>
-                    <strong>New projects.</strong> Opening a repository creates a VM, installs Node, T3 and the agent CLIs, starts T3 and clones the
-                    repository. A fresh VM is ready in 16 to 24 seconds, or about a minute on Railway.
+                    <strong>New projects.</strong> Opening a repository clones it onto a VM with room, as described below, and registers it with T3
+                    there. Only when no VM has room does VM Bridge create one, install Node, T3 and the agent CLIs, and start T3. A new VM takes from
+                    about 16 seconds on Daytona to 95 on E2B.
                   </>,
                   <>
-                    <strong>New threads.</strong> Each goes to one of its project&apos;s VMs with room: fewer than 2 running turns per vCPU, under 80%
-                    of memory used and 3 GB of disk free. An awake VM comes first, then a sleeping one. With no room anywhere, VM Bridge adds a VM
-                    like the project&apos;s first, up to 4. If the provider refuses, the thread runs on the least loaded VM and its setup says it may
-                    be slow.
+                    <strong>New threads.</strong> Each goes to the least loaded of its project&apos;s VMs with room, as described below.
                   </>,
                   <>
                     <strong>Running threads stay put.</strong> A thread&apos;s worktree, branch and unpushed changes live on its VM, so it never moves.
@@ -381,15 +388,35 @@ bun run compile        # dist/vmbridge
               />
             </Section>
 
+            <Section id="placement" title="Where repositories run">
+              <p>
+                VMs are not tied to one repository. A repository that needs a VM goes on an existing VM of the provider and size it uses, as long
+                as that VM has room:
+              </p>
+              <List items={["fewer than 2 running turns per vCPU", "under 80% of its memory used", "at least 3 GB of disk free"]} />
+              <p>
+                The least loaded awake VM with room comes first, then a sleeping one with room. VM Bridge creates a new VM only when none has room.
+                Each repository gets its own folder on the VM, such as <Code>/workspace/my-app</Code>.
+              </p>
+              <List
+                items={[
+                  "New threads and OpenCode worktrees follow the same rules, so a busy repository spreads over up to 4 VMs, including VMs other repositories use.",
+                  "If no VM can be added, the thread runs on the least loaded VM and says it may be slow. VM Bridge tries adding a VM again after 10 minutes.",
+                  "A thread's worktree, branch and unpushed changes live on its VM, so a running thread never moves. A new thread from a branch only one VM has starts on that VM.",
+                  "Deleting a VM on the dashboard names every repository on it first.",
+                ]}
+              />
+            </Section>
+
             <Section id="sleep" title="Sleep and wake">
               <p>
                 A VM counts as idle when no device has used it and nothing is waiting on it: no running agent turn, queued work, pending approval
-                or enabled automation. After the idle minutes you set, VM Bridge saves each thread on that VM and puts it to sleep. The threads stay
+                enabled automation or busy OpenCode agent. After the idle minutes you set, VM Bridge saves each thread on that VM and puts it to sleep. The threads stay
                 readable in T3 Code while it sleeps.
               </p>
               <p>
                 Send a message in a sleeping thread and T3 Code shows <Code>Waking the boxd VM...</Code> until the VM answers. Then the message goes
-                through as usual.
+                through as usual. A prompt or request from OpenCode wakes a sleeping VM the same way.
               </p>
               <Table
                 head={["Provider", "Sleep", "Wake", "Measured wake"]}
@@ -414,6 +441,7 @@ bun run compile        # dist/vmbridge
                     <div className="min-w-0 text-sm">
                       <div className="font-medium text-foreground">{p.name}</div>
                       <div>{[...new Set(p.sizes)].join(" · ")}</div>
+                      <div className="text-faint">Default size: {p.sizes[p.defaultSize === "small" ? 0 : 1]}</div>
                       <div className="text-faint">Reached through: {p.reach}</div>
                     </div>
                   </div>
@@ -537,9 +565,9 @@ bun run compile        # dist/vmbridge
               </p>
             </Section>
 
-            <Section id="instructions" title="AGENTS.md">
+            <Section id="instructions" title="Instructions">
               <p>
-                The AGENTS.md tab of the Skills page lists each agent&apos;s global file found on this machine. Switch one on and every VM gets it, at
+                The Instructions tab of the Skills page lists each agent&apos;s global file found on this machine. Switch one on and every VM gets it, at
                 the path that agent reads, on the same terms as skills: awake VMs right away, sleeping VMs before they serve anything on wake, new
                 VMs at setup, and edits here within a few seconds.
               </p>
@@ -560,21 +588,21 @@ bun run compile        # dist/vmbridge
 
             <Section id="network" title="Addresses and Tailscale">
               <p>
-                VM Bridge listens on <Code>0.0.0.0</Code> by default, so phones and laptops on your network can reach it. Pass{" "}
-                <Code>--host 127.0.0.1</Code> to keep it on this machine.
+                VM Bridge answers on this machine and on Tailscale by default. Your local network is off until you turn it on under Settings,
+                Addresses, or start with <Code>--host 0.0.0.0</Code> for every network. <Code>--host 127.0.0.1</Code> keeps it on this machine.
               </p>
               <Table
                 head={["Address", "Example"]}
                 rows={[
                   ["This machine", <Code key="1">http://127.0.0.1:3774</Code>],
-                  ["Local network", <Code key="2">http://192.168.1.20:3774</Code>],
+                  ["Local network, once turned on", <Code key="2">http://192.168.1.20:3774</Code>],
                   ["Tailscale IP", <Code key="3">http://100.101.102.103:3774</Code>],
                   ["Tailscale name", <Code key="4">http://mac-mini.tail.ts.net:3774</Code>],
                   ["Tailscale HTTPS", <Code key="5">https://mac-mini.tail.ts.net</Code>],
                   ["Cloudflare Tunnel", <Code key="6">https://bridge.example.com</Code>],
                 ]}
               />
-              <p>Turn on Tailscale HTTPS under Settings to reach VM Bridge from anywhere on your tailnet with a certificate.</p>
+              <p>Turn on Tailscale HTTPS under Settings, Addresses to reach VM Bridge from anywhere on your tailnet with a certificate.</p>
             </Section>
 
             <Section id="cloudflare" title="Cloudflare Tunnel">
@@ -689,7 +717,7 @@ bun run compile        # dist/vmbridge
                   ["An agent shows as signed out on a VM", "Add its sign-in under Accounts, or in your provider's dashboard if it supplies them."],
                   ["The pairing link does not work", "Links work once and expire after 15 minutes. Create a new one."],
                   ["The T3 server on a VM did not answer", "The VM may be busy or the provider slow. Check the VM on the dashboard canvas, then retry."],
-                  ["Waking takes longer than usual", "Stopped VMs (Daytona, Boat) start T3 cold, which adds a few seconds over a paused VM."],
+                  ["Waking takes longer than usual", "Stopped VMs (Daytona, Boat, Kubi) start T3 cold, which adds a few seconds over a paused VM."],
                   ["You forgot the dashboard password", <>Run <Code key="k">vmbridge password</Code> on the machine to set a new one.</>],
                 ]}
               />

@@ -7,7 +7,7 @@ import { site } from "./site";
  * link (both terminal only, see apps/cli/src/index.ts) can't work for them. The password comes from VMBRIDGE_PASSWORD
  * instead, which `vmbridge` and `vmbridge service install` save on a first install. Server only, like site.ts.
  */
-export const agentPrompt = `Help me install VM Bridge on this computer and get it running. VM Bridge is a free, open source server that runs T3 Code agents on cloud VMs. Docs: ${site.url}/docs. Source: ${github}.
+export const agentPrompt = `Help me install VM Bridge on this computer and get it running. VM Bridge is a free, open source server that runs T3 Code and OpenCode agents on cloud VMs. Docs: ${site.url}/docs. Source: ${github}.
 
 1. Check that this is macOS or Linux. VM Bridge does not run on Windows, so if it is Windows, tell me and stop.
 2. Tell me in a few lines what you will do (download one file to ~/.local/bin, start it, open its dashboard in my browser) and ask if I want to go ahead. Stop if I say no.
@@ -29,5 +29,5 @@ export const agentPrompt = `Help me install VM Bridge on this computer and get i
 Then tell me:
 - The dashboard address, and that I log in with my password.
 - If the output says saved keys are encrypted with a new key, where that key is, and that I should back it up.
-- What to do next in the dashboard: add a cloud provider and its API key, and sign in Codex, Claude Code or OpenCode. Then under Settings, Devices, create a pairing link and paste it into T3 Code as a remote environment.
+- What to do next in the dashboard: add a cloud provider and its API key, and sign in Codex, Claude Code or OpenCode. Then under Settings, Devices, create a pairing link and paste it into T3 Code as a remote environment, or run \`vb opencode\` in a repository to use OpenCode.
 - How to stop it (\`vmbridge stop\`) and update it (\`vmbridge update\`).`;
