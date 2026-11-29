@@ -34,6 +34,9 @@ export async function api<T>(path: string, options: { method?: string; body?: un
 
 const trafficLimit = 300;
 
+/** How long to wait before opening the event stream again after each failure in a row. */
+const retryDelaysMs = [3_000, 5_000, 10_000, 15_000, 30_000];
+
 /** The latest `trafficLimit` requests and as many other events, so a burst of requests cannot hide startup or a failure. */
 function trimTraffic(events: TrafficEvent[]) {
   let requests = 0;
@@ -74,30 +77,48 @@ export function useLive() {
       loadTraffic(true);
       loadOverview();
     }, 5_000);
-    const source = new EventSource("/admin/api/events");
-    source.onopen = () => setOnline(true);
-    source.onerror = () => {
-      setOnline(false);
-      // A closed stream after a failed reconnect usually means the session ended, such as after a password change elsewhere.
-      if (source.readyState !== EventSource.CLOSED) return;
-      void api<{ authenticated: boolean }>("/auth").then(
-        (auth) => {
-          if (!auth.authenticated) for (const listener of loggedOut) listener();
-        },
-        () => {},
-      );
+    let source: EventSource | undefined;
+    let retry: ReturnType<typeof setTimeout> | undefined;
+    let failures = 0;
+    let opens = 0;
+    const connect = () => {
+      const stream = new EventSource("/admin/api/events");
+      source = stream;
+      stream.onopen = () => {
+        failures = 0;
+        setOnline(true);
+        // The stream starts with the overview. Requests made while it was down come from the traffic list.
+        if (opens++ > 0) loadTraffic(false);
+      };
+      stream.onerror = () => {
+        setOnline(false);
+        // The browser retries a dropped connection by itself, but gives up for good on an error answer, such as
+        // the tunnel's while VM Bridge restarts. Then open a new stream, waiting longer after each failure.
+        if (stream.readyState !== EventSource.CLOSED) return;
+        const delay = retryDelaysMs[Math.min(failures++, retryDelaysMs.length - 1)];
+        const reconnect = () => {
+          if (!cancelled) retry = setTimeout(connect, delay);
+        };
+        // It can also mean the session ended, such as after a password change elsewhere.
+        void api<{ authenticated: boolean }>("/auth").then((auth) => {
+          if (auth.authenticated) reconnect();
+          else for (const listener of loggedOut) listener();
+        }, reconnect);
+      };
+      stream.onmessage = (event) => {
+        streaming = true;
+        clearInterval(polling);
+        const live = JSON.parse(event.data as string) as LiveMessage;
+        if (live.type === "overview") setOverview(live.overview);
+        else setTraffic((current) => trimTraffic([...current, live.event]));
+      };
     };
-    source.onmessage = (event) => {
-      streaming = true;
-      clearInterval(polling);
-      const live = JSON.parse(event.data as string) as LiveMessage;
-      if (live.type === "overview") setOverview(live.overview);
-      else setTraffic((current) => trimTraffic([...current, live.event]));
-    };
+    connect();
     return () => {
       cancelled = true;
       clearInterval(polling);
-      source.close();
+      clearTimeout(retry);
+      source?.close();
     };
   }, []);
 
