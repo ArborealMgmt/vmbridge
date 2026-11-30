@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { checksumFor, isNewer, latestVersion } from "../src/release.ts";
+import { checksumFor, isNewer, latestVersion, releaseRepo } from "../src/release.ts";
 
 test("compares release versions by number, with a prerelease before its release", () => {
   expect(isNewer("1.2.0", "1.1.9")).toBe(true);
@@ -26,6 +26,7 @@ test("finds a file's checksum in SHA256SUMS, in text or binary mode, and nothing
 });
 
 test("reads the latest version from the release tag", async () => {
+  expect(releaseRepo).toBe("ArborealMgmt/vmbridge");
   const answer = (status: number, body: unknown) => async () => Response.json(body, { status });
   expect(await latestVersion(answer(200, { tag_name: "v1.2.3" }))).toBe("1.2.3");
   await expect(latestVersion(answer(403, { message: "rate limited" }))).rejects.toThrow("403");

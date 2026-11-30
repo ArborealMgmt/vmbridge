@@ -45,10 +45,13 @@ Website and docs: [vmbridge.ordinity.com](https://vmbridge.ordinity.com)
 
 ## Install
 
+Arboreal's fork and release maintenance are documented in
+[docs/arboreal-fork.md](docs/arboreal-fork.md).
+
 macOS and Linux:
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/vkpdeveloper/vmbridge/main/install.sh | sh
+curl -fsSL https://raw.githubusercontent.com/ArborealMgmt/vmbridge/main/install.sh | sh
 ```
 
 This installs one `vmbridge` file in `~/.local/bin` (set `VMBRIDGE_INSTALL_DIR` to change it), and
@@ -67,7 +70,7 @@ Or run it on Cloudflare, with no machine of your own: see [Cloudflare Workers](#
 Each release file is signed with a build attestation that ties it to the GitHub Actions run and commit that built it. To check an installed file with the [GitHub CLI](https://cli.github.com):
 
 ```sh
-gh attestation verify "${VMBRIDGE_INSTALL_DIR:-$HOME/.local/bin}/vmbridge" --repo vkpdeveloper/vmbridge
+gh attestation verify "${VMBRIDGE_INSTALL_DIR:-$HOME/.local/bin}/vmbridge" --repo ArborealMgmt/vmbridge
 ```
 
 ## Get started
@@ -253,7 +256,7 @@ update the dashboard tunnel to match. The tunnel's config and credentials live i
 
 ## Cloudflare Workers
 
-[![Deploy to Cloudflare](https://deploy.workers.cloudflare.com/button)](https://deploy.workers.cloudflare.com/?url=https://github.com/vkpdeveloper/vmbridge)
+[![Deploy to Cloudflare](https://deploy.workers.cloudflare.com/button)](https://deploy.workers.cloudflare.com/?url=https://github.com/ArborealMgmt/vmbridge)
 
 The button copies VM Bridge to your GitHub account and runs it on your Cloudflare account. The free
 Workers plan is usually enough: VM Bridge uses most of its daily Durable Object time, so an account

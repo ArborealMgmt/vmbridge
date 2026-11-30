@@ -245,7 +245,7 @@ export default function Docs() {
                 Then run <Code>vmbridge</Code> and open the setup link it prints. To update later, run <Code>vmbridge update</Code>.
               </p>
               <p>To build from source instead, with Bun 1.4.4 or newer:</p>
-              <Block>{`git clone https://github.com/vkpdeveloper/vmbridge
+              <Block>{`git clone https://github.com/ArborealMgmt/vmbridge
 cd vmbridge
 bun install
 bun run compile        # dist/vmbridge
