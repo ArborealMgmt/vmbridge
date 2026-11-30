@@ -6,6 +6,8 @@ import { opencodeConfigPath, screenToolsFiles, screenToolsSetup, type ScreenTool
 
 /** Everything VM Bridge installs or keeps lives here, on the disk that survives sleep. */
 export const root = "/workspace/.vmbridge";
+/** Tool directories available to T3 and every agent shell. No credentials are held in this path. */
+export const managedToolPath = `${root}/node/bin:${root}/npm/bin:${root}/gh/bin:${root}/tools/bin`;
 export const t3Port = 3773;
 export const t3DataDir = `${root}/t3`;
 /** VM Bridge clones each project's repository here. */
@@ -134,7 +136,7 @@ export function envValueProblem(value: string) {
 function envFile(credentials: VmCredentials, fingerprint: string) {
   const lines = [
     `unset ${providerVars.join(" ")}`,
-    `export PATH="${root}/node/bin:${root}/npm/bin:${root}/gh/bin:${root}/tools/bin:$PATH"`,
+    `export PATH="${managedToolPath}:$PATH"`,
     // Not exported: only start-t3.sh reads it, to record what the server starts with.
     `VMBRIDGE_CREDENTIALS=${fingerprint}`,
   ];

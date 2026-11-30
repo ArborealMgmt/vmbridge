@@ -62,11 +62,14 @@ afterEach(() => {
 });
 
 /** A VM whose setup and T3 start succeed at once. */
-function fakeBox(id: string) {
+function fakeBox(id: string, program: (source: string) => void = () => {}) {
   const ok = (stdout = "") => ({ ok: true, exitCode: 0, stdout, stderr: "", output: stdout });
   return {
     id,
-    run: async (command: string) => (command.includes("well-known") ? ok(JSON.stringify({ orchestrationProtocolVersion: 2 })) : ok("token")),
+    run: async (command: string, options?: { stdin?: string }) => {
+      if (options?.stdin?.includes("echo custom base tools")) program(options.stdin);
+      return command.includes("well-known") ? ok(JSON.stringify({ orchestrationProtocolVersion: 2 })) : ok("token");
+    },
     files: { write: async () => {}, read: async () => Promise.reject(new Error("No such file.")) },
     process: () => ({ stop: async () => {} }),
   } as unknown as Box;
@@ -82,11 +85,12 @@ function setup() {
   const traffic = { record: () => {} } as unknown as Traffic;
   const agents = { vmSecrets: async () => ({}), adoptCodex: () => {} } as unknown as AgentAuth;
   const events: string[] = [];
+  const hookPrograms: string[] = [];
   let boxes = 0;
   let snapshots = 0;
   const driver = {
     create: async (_input: unknown, from?: string) => {
-      const box = fakeBox(`sb${++boxes}`);
+      const box = fakeBox(`sb${++boxes}`, (source) => hookPrograms.push(source));
       events.push(from ? `create ${box.id} from ${from}` : `create ${box.id}`);
       return box;
     },
@@ -101,10 +105,30 @@ function setup() {
   const fleet = new Fleet(store, settings, new Secrets(db, testEncryption), traffic, agents, new Skills(db, testEncryption), openSocket);
   fleet.driver = () => driver as unknown as Driver;
   fleets.push(fleet);
-  return { fleet, store, settings, driver, events };
+  return { fleet, store, settings, driver, events, hookPrograms };
 }
 
 describe("base snapshots", () => {
+  test("runs a custom base script with the managed tool PATH before snapshotting", async () => {
+    const path = `/tmp/vmbridge-base-${crypto.randomUUID()}.sh`;
+    const previous = process.env.VMBRIDGE_BASE_SETUP_SCRIPT;
+    await Bun.write(path, "echo custom base tools\n");
+    try {
+      process.env.VMBRIDGE_BASE_SETUP_SCRIPT = path;
+      const { fleet, events, hookPrograms } = setup();
+      delete process.env.VMBRIDGE_BASE_SETUP_SCRIPT;
+      await fleet.create();
+      await fleet.bases.settled();
+      expect(hookPrograms).toHaveLength(1);
+      expect(hookPrograms[0]).toContain('export PATH="/workspace/.vmbridge/node/bin:/workspace/.vmbridge/npm/bin:/workspace/.vmbridge/gh/bin:/workspace/.vmbridge/tools/bin:$PATH"');
+      expect(events.some((event) => event.startsWith("snapshot"))).toBe(true);
+    } finally {
+      if (previous === undefined) delete process.env.VMBRIDGE_BASE_SETUP_SCRIPT;
+      else process.env.VMBRIDGE_BASE_SETUP_SCRIPT = previous;
+      rmSync(path, { force: true });
+    }
+  });
+
   test("the first VMs start the plain way while one build runs, then new VMs start from its snapshot", async () => {
     const { fleet, store, events } = setup();
     await Promise.all([fleet.create(), fleet.create()]);

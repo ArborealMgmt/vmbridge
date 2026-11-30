@@ -4,7 +4,7 @@ import type { ProviderId, ProviderSetup, VmSize } from "@vmbridge/contracts";
 import { providers, type Driver } from "../providers/index.ts";
 import type { BaseSnapshot, Store } from "../store.ts";
 import type { Traffic } from "../traffic.ts";
-import { check, prepareBase, runProgram, setupStamp, t3Port } from "./runtime.ts";
+import { check, managedToolPath, prepareBase, runProgram, setupStamp, t3Port } from "./runtime.ts";
 
 /** A base snapshot this old is rebuilt, so new VMs get recent agent CLIs, which setup installs at their latest. */
 export const baseMaxAgeMs = 7 * 24 * 60 * 60_000;
@@ -248,7 +248,7 @@ export class Bases {
       try {
         await prepareBase(box, t3Version);
         if (this.setupScript) {
-          await runProgram(box, this.setupScript, "Base setup script", 15 * 60_000);
+          await runProgram(box, `export PATH="${managedToolPath}:$PATH"\n${this.setupScript}`, "Base setup script", 15 * 60_000);
           await check(box, "sync", "Syncing base setup tools");
         }
         signal.throwIfAborted();
