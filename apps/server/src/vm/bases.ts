@@ -1,9 +1,10 @@
 import { SandboxError } from "@opencoredev/sandbox-sdk";
+import { createHash } from "node:crypto";
 import type { ProviderId, ProviderSetup, VmSize } from "@vmbridge/contracts";
 import { providers, type Driver } from "../providers/index.ts";
 import type { BaseSnapshot, Store } from "../store.ts";
 import type { Traffic } from "../traffic.ts";
-import { prepareBase, setupStamp, t3Port } from "./runtime.ts";
+import { check, managedToolPath, prepareBase, runProgram, setupStamp, t3Port } from "./runtime.ts";
 
 /** A base snapshot this old is rebuilt, so new VMs get recent agent CLIs, which setup installs at their latest. */
 export const baseMaxAgeMs = 7 * 24 * 60 * 60_000;
@@ -13,7 +14,24 @@ export const baseRetryMs = 10 * 60_000;
  * A build running longer than this is given up: its VM is deleted and it counts as failed, so a hung provider call
  * cannot hold its provider back, and Retry or a new key can start another.
  */
-export const baseSetupLimitMs = 15 * 60_000;
+export const baseSetupLimitMs = 30 * 60_000;
+
+/** Optional host-side, credential-free script run only while building a new base snapshot. Restart to reload it. */
+export function baseSetupScript(path = process.env.VMBRIDGE_BASE_SETUP_SCRIPT): string | null {
+  if (!path) return null;
+  // This module is also bundled for Cloudflare Workers, which have no host filesystem.
+  if (typeof Bun === "undefined") throw new Error("A base setup script requires the local VMBridge server.");
+  const read = Bun.spawnSync({ cmd: ["cat", path], stdout: "pipe", stderr: "pipe" });
+  if (read.exitCode !== 0) throw new Error(`Cannot read base setup script ${path}: ${read.stderr.toString().trim()}`);
+  const script = read.stdout.toString();
+  if (!script.trim()) throw new Error(`Base setup script is empty: ${path}`);
+  return script;
+}
+
+export function baseStamp(t3Version: string, script: string | null) {
+  if (!script) return setupStamp(t3Version);
+  return createHash("sha256").update(setupStamp(t3Version)).update("\n").update(script).digest("hex");
+}
 
 /**
  * The snapshot a new VM starts from: the saved one when it holds what setup installs now (same stamp) and is
@@ -30,6 +48,8 @@ export function chooseBase(base: BaseSnapshot | null, stamp: string, now: number
  * created without a current one.
  */
 export class Bases {
+  private readonly setupScriptPath = process.env.VMBRIDGE_BASE_SETUP_SCRIPT;
+  private setupScript: string | null | undefined;
   private readonly building = new Map<string, { startedAt: number; done: Promise<void>; abort: AbortController }>();
   private readonly failures = new Map<string, { at: number; reason: string }>();
 
@@ -42,6 +62,13 @@ export class Bases {
     /** Called when a build starts, ends, or is given up. */
     private readonly changed: () => void,
   ) {}
+
+  private script(): string | null {
+    // A bad operator path must fail the base operation, not server construction.
+    // Keep the content fixed for this server process so its snapshot stamp matches what ran.
+    if (this.setupScript === undefined) this.setupScript = baseSetupScript(this.setupScriptPath);
+    return this.setupScript;
+  }
 
   /** A rebuild of a snapshot on record runs in the background, so the provider stays ready meanwhile. */
   status(provider: ProviderId, size: VmSize, now = Date.now()): ProviderSetup {
@@ -70,7 +97,7 @@ export class Bases {
    */
   choose(provider: ProviderId, size: VmSize, t3Version: string): { from: string | null; rebuild: boolean } {
     if (!this.driver(provider).snapshot) return { from: null, rebuild: false };
-    return chooseBase(this.store.base(provider, size), setupStamp(t3Version), Date.now());
+    return chooseBase(this.store.base(provider, size), baseStamp(t3Version, this.script()), Date.now());
   }
 
   /** Forgets a snapshot a VM could not start from, which may be gone or belong to another account. */
@@ -228,6 +255,11 @@ export class Bases {
       let snapshot: string;
       try {
         await prepareBase(box, t3Version);
+        const script = this.script();
+        if (script) {
+          await runProgram(box, `export PATH="${managedToolPath}:$PATH"\n${script}`, "Base setup script", 15 * 60_000);
+          await check(box, "sync", "Syncing base setup tools");
+        }
         signal.throwIfAborted();
         if (!driver.snapshot) throw new Error(`${provider} cannot snapshot a VM.`);
         snapshot = await driver.snapshot(box);
@@ -247,7 +279,7 @@ export class Bases {
         );
       }
       const replaced = this.store.base(provider, size)?.snapshot;
-      this.store.saveBase(provider, size, { snapshot, stamp: setupStamp(t3Version), createdAt: Date.now() });
+      this.store.saveBase(provider, size, { snapshot, stamp: baseStamp(t3Version, this.script()), createdAt: Date.now() });
       if (replaced && replaced !== snapshot) this.store.retireSnapshot(provider, replaced);
       await this.sweep(provider);
       this.record(provider, `build ${size} base snapshot`, "ok", Math.round(performance.now() - started));

@@ -4,7 +4,7 @@ import { githubHeaders } from "./github.ts";
 import type { Job } from "./jobs.ts";
 import type { Settings } from "./settings.ts";
 
-export const releaseRepo = "vkpdeveloper/vmbridge";
+export const releaseRepo = "ArborealMgmt/vmbridge";
 
 /** Checked at most this often for the dashboard, since GitHub limits requests without a token to 60 an hour. */
 export const releaseCheckMs = 6 * 60 * 60_000;

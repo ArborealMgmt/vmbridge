@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, jest, spyOn, test } from "bun:test";
 import { SandboxError } from "@opencoredev/sandbox-sdk";
+import { rmSync } from "node:fs";
 import type { AgentAuth } from "../src/agent-auth/profiles.ts";
 import { openSocket } from "../src/bun/socket.ts";
 import { openDatabase } from "../src/bun/sqlite.ts";
@@ -9,7 +10,7 @@ import { Secrets, Settings } from "../src/settings.ts";
 import { Skills } from "../src/skills.ts";
 import { Store } from "../src/store.ts";
 import type { Traffic } from "../src/traffic.ts";
-import { baseMaxAgeMs, baseSetupLimitMs, chooseBase } from "../src/vm/bases.ts";
+import { baseMaxAgeMs, baseSetupLimitMs, baseSetupScript, baseStamp, chooseBase } from "../src/vm/bases.ts";
 import { setupStamp } from "../src/vm/runtime.ts";
 import { testEncryption } from "./key.ts";
 
@@ -28,6 +29,24 @@ describe("choosing a base snapshot for a new VM", () => {
     expect(chooseBase(base, stamp, now)).toEqual({ from: "snap1", rebuild: false });
   });
 
+  test("a changed base setup script invalidates the saved snapshot", () => {
+    expect(baseStamp("1.0.0", null)).toBe(stamp);
+    const withTools = baseStamp("1.0.0", "echo tools v1");
+    expect(chooseBase({ ...base, stamp: withTools }, withTools, now).from).toBe("snap1");
+    expect(chooseBase({ ...base, stamp: withTools }, baseStamp("1.0.0", "echo tools v2"), now).rebuild).toBe(true);
+  });
+
+  test("reads the operator's script at startup and rejects a missing file", async () => {
+    const path = `/tmp/vmbridge-base-${crypto.randomUUID()}.sh`;
+    try {
+      await Bun.write(path, "echo installed\n");
+      expect(baseSetupScript(path)).toBe("echo installed\n");
+    } finally {
+      rmSync(path, { force: true });
+    }
+    expect(() => baseSetupScript(path)).toThrow("Cannot read base setup script");
+  });
+
   test("creates the plain way and rebuilds when there is none, it is out of date, or it is a week old", () => {
     const plain = { from: null, rebuild: true };
     expect(chooseBase(null, stamp, now)).toEqual(plain);
@@ -43,11 +62,14 @@ afterEach(() => {
 });
 
 /** A VM whose setup and T3 start succeed at once. */
-function fakeBox(id: string) {
+function fakeBox(id: string, program: (source: string) => void = () => {}) {
   const ok = (stdout = "") => ({ ok: true, exitCode: 0, stdout, stderr: "", output: stdout });
   return {
     id,
-    run: async (command: string) => (command.includes("well-known") ? ok(JSON.stringify({ orchestrationProtocolVersion: 2 })) : ok("token")),
+    run: async (command: string, options?: { stdin?: string }) => {
+      if (options?.stdin?.includes("echo custom base tools")) program(options.stdin);
+      return command.includes("well-known") ? ok(JSON.stringify({ orchestrationProtocolVersion: 2 })) : ok("token");
+    },
     files: { write: async () => {}, read: async () => Promise.reject(new Error("No such file.")) },
     process: () => ({ stop: async () => {} }),
   } as unknown as Box;
@@ -63,11 +85,12 @@ function setup() {
   const traffic = { record: () => {} } as unknown as Traffic;
   const agents = { vmSecrets: async () => ({}), adoptCodex: () => {} } as unknown as AgentAuth;
   const events: string[] = [];
+  const hookPrograms: string[] = [];
   let boxes = 0;
   let snapshots = 0;
   const driver = {
     create: async (_input: unknown, from?: string) => {
-      const box = fakeBox(`sb${++boxes}`);
+      const box = fakeBox(`sb${++boxes}`, (source) => hookPrograms.push(source));
       events.push(from ? `create ${box.id} from ${from}` : `create ${box.id}`);
       return box;
     },
@@ -82,10 +105,42 @@ function setup() {
   const fleet = new Fleet(store, settings, new Secrets(db, testEncryption), traffic, agents, new Skills(db, testEncryption), openSocket);
   fleet.driver = () => driver as unknown as Driver;
   fleets.push(fleet);
-  return { fleet, store, settings, driver, events };
+  return { fleet, store, settings, driver, events, hookPrograms };
 }
 
 describe("base snapshots", () => {
+  test("a missing base script leaves the server constructible and fails the VM operation", async () => {
+    const previous = process.env.VMBRIDGE_BASE_SETUP_SCRIPT;
+    process.env.VMBRIDGE_BASE_SETUP_SCRIPT = `/tmp/vmbridge-missing-${crypto.randomUUID()}.sh`;
+    try {
+      const { fleet } = setup();
+      await expect(fleet.create()).rejects.toThrow("Cannot read base setup script");
+    } finally {
+      if (previous === undefined) delete process.env.VMBRIDGE_BASE_SETUP_SCRIPT;
+      else process.env.VMBRIDGE_BASE_SETUP_SCRIPT = previous;
+    }
+  });
+
+  test("runs a custom base script with the managed tool PATH before snapshotting", async () => {
+    const path = `/tmp/vmbridge-base-${crypto.randomUUID()}.sh`;
+    const previous = process.env.VMBRIDGE_BASE_SETUP_SCRIPT;
+    await Bun.write(path, "echo custom base tools\n");
+    try {
+      process.env.VMBRIDGE_BASE_SETUP_SCRIPT = path;
+      const { fleet, events, hookPrograms } = setup();
+      delete process.env.VMBRIDGE_BASE_SETUP_SCRIPT;
+      await fleet.create();
+      await fleet.bases.settled();
+      expect(hookPrograms).toHaveLength(1);
+      expect(hookPrograms[0]).toContain('export PATH="/workspace/.vmbridge/node/bin:/workspace/.vmbridge/npm/bin:/workspace/.vmbridge/gh/bin:/workspace/.vmbridge/tools/bin:$PATH"');
+      expect(events.some((event) => event.startsWith("snapshot"))).toBe(true);
+    } finally {
+      if (previous === undefined) delete process.env.VMBRIDGE_BASE_SETUP_SCRIPT;
+      else process.env.VMBRIDGE_BASE_SETUP_SCRIPT = previous;
+      rmSync(path, { force: true });
+    }
+  });
+
   test("the first VMs start the plain way while one build runs, then new VMs start from its snapshot", async () => {
     const { fleet, store, events } = setup();
     await Promise.all([fleet.create(), fleet.create()]);
@@ -373,7 +428,7 @@ describe("setting up a provider", () => {
       jest.useRealTimers();
     }
     const builder = events.find((event) => event.startsWith("create"))!.slice("create ".length);
-    expect(fleet.setup("boxd")).toEqual({ state: "failed", reason: "Setup took longer than 15 minutes." });
+    expect(fleet.setup("boxd")).toEqual({ state: "failed", reason: `Setup took longer than ${baseSetupLimitMs / 60_000} minutes.` });
     await until(() => events.includes(`destroy ${builder}`));
     expect(store.base("boxd", "medium")?.builder).toBeNull();
 

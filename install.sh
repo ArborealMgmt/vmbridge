@@ -1,10 +1,10 @@
 #!/bin/sh
 # Installs VM Bridge (server, dashboard and CLI in one file) on macOS or Linux.
-#   curl -fsSL https://raw.githubusercontent.com/vkpdeveloper/vmbridge/main/install.sh | sh
+#   curl -fsSL https://raw.githubusercontent.com/ArborealMgmt/vmbridge/main/install.sh | sh
 # VMBRIDGE_INSTALL_DIR picks where the file goes (default ~/.local/bin).
 set -eu
 
-repo="vkpdeveloper/vmbridge"
+repo="ArborealMgmt/vmbridge"
 dir="${VMBRIDGE_INSTALL_DIR:-$HOME/.local/bin}"
 
 case "$(uname -s)" in

@@ -8,6 +8,9 @@ they wake when you send a message. It's free and open source, and you only pay y
 
 Docs: [vmbridge.ordinity.com/docs](https://vmbridge.ordinity.com/docs)
 
+This is Arboreal’s fork for staff sandboxes. The website belongs to upstream.
+Use this repository’s installer and releases for the fork.
+
 ## Features
 
 - Works with boxd, Instabox, Daytona, Boat, Railway, E2B, Freestyle, Superserve, Kubi and Vast.ai,
@@ -23,10 +26,13 @@ Docs: [vmbridge.ordinity.com/docs](https://vmbridge.ordinity.com/docs)
 
 ## Install
 
+Arboreal's fork and release maintenance are documented in
+[docs/arboreal-fork.md](docs/arboreal-fork.md).
+
 macOS and Linux:
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/vkpdeveloper/vmbridge/main/install.sh | sh
+curl -fsSL https://raw.githubusercontent.com/ArborealMgmt/vmbridge/main/install.sh | sh
 ```
 
 This installs `vmbridge` (and `vb` as a short name) in `~/.local/bin`. Run `vmbridge update` to
@@ -34,7 +40,7 @@ update.
 
 Or run it on Cloudflare with no machine of your own:
 
-[![Deploy to Cloudflare](https://deploy.workers.cloudflare.com/button)](https://deploy.workers.cloudflare.com/?url=https://github.com/vkpdeveloper/vmbridge)
+[![Deploy to Cloudflare](https://deploy.workers.cloudflare.com/button)](https://deploy.workers.cloudflare.com/?url=https://github.com/ArborealMgmt/vmbridge)
 
 See [docs/cloudflare.md](docs/cloudflare.md).
 
