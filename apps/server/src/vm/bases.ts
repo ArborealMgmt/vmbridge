@@ -48,7 +48,8 @@ export function chooseBase(base: BaseSnapshot | null, stamp: string, now: number
  * created without a current one.
  */
 export class Bases {
-  private readonly setupScript = baseSetupScript();
+  private readonly setupScriptPath = process.env.VMBRIDGE_BASE_SETUP_SCRIPT;
+  private setupScript: string | null | undefined;
   private readonly building = new Map<string, { startedAt: number; done: Promise<void>; abort: AbortController }>();
   private readonly failures = new Map<string, { at: number; reason: string }>();
 
@@ -61,6 +62,13 @@ export class Bases {
     /** Called when a build starts, ends, or is given up. */
     private readonly changed: () => void,
   ) {}
+
+  private script(): string | null {
+    // A bad operator path must fail the base operation, not server construction.
+    // Keep the content fixed for this server process so its snapshot stamp matches what ran.
+    if (this.setupScript === undefined) this.setupScript = baseSetupScript(this.setupScriptPath);
+    return this.setupScript;
+  }
 
   /** A rebuild of a snapshot on record runs in the background, so the provider stays ready meanwhile. */
   status(provider: ProviderId, size: VmSize, now = Date.now()): ProviderSetup {
@@ -89,7 +97,7 @@ export class Bases {
    */
   choose(provider: ProviderId, size: VmSize, t3Version: string): { from: string | null; rebuild: boolean } {
     if (!this.driver(provider).snapshot) return { from: null, rebuild: false };
-    return chooseBase(this.store.base(provider, size), baseStamp(t3Version, this.setupScript), Date.now());
+    return chooseBase(this.store.base(provider, size), baseStamp(t3Version, this.script()), Date.now());
   }
 
   /** Forgets a snapshot a VM could not start from, which may be gone or belong to another account. */
@@ -247,8 +255,9 @@ export class Bases {
       let snapshot: string;
       try {
         await prepareBase(box, t3Version);
-        if (this.setupScript) {
-          await runProgram(box, `export PATH="${managedToolPath}:$PATH"\n${this.setupScript}`, "Base setup script", 15 * 60_000);
+        const script = this.script();
+        if (script) {
+          await runProgram(box, `export PATH="${managedToolPath}:$PATH"\n${script}`, "Base setup script", 15 * 60_000);
           await check(box, "sync", "Syncing base setup tools");
         }
         signal.throwIfAborted();
@@ -270,7 +279,7 @@ export class Bases {
         );
       }
       const replaced = this.store.base(provider, size)?.snapshot;
-      this.store.saveBase(provider, size, { snapshot, stamp: baseStamp(t3Version, this.setupScript), createdAt: Date.now() });
+      this.store.saveBase(provider, size, { snapshot, stamp: baseStamp(t3Version, this.script()), createdAt: Date.now() });
       if (replaced && replaced !== snapshot) this.store.retireSnapshot(provider, replaced);
       await this.sweep(provider);
       this.record(provider, `build ${size} base snapshot`, "ok", Math.round(performance.now() - started));

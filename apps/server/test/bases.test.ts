@@ -109,6 +109,18 @@ function setup() {
 }
 
 describe("base snapshots", () => {
+  test("a missing base script leaves the server constructible and fails the VM operation", async () => {
+    const previous = process.env.VMBRIDGE_BASE_SETUP_SCRIPT;
+    process.env.VMBRIDGE_BASE_SETUP_SCRIPT = `/tmp/vmbridge-missing-${crypto.randomUUID()}.sh`;
+    try {
+      const { fleet } = setup();
+      await expect(fleet.create()).rejects.toThrow("Cannot read base setup script");
+    } finally {
+      if (previous === undefined) delete process.env.VMBRIDGE_BASE_SETUP_SCRIPT;
+      else process.env.VMBRIDGE_BASE_SETUP_SCRIPT = previous;
+    }
+  });
+
   test("runs a custom base script with the managed tool PATH before snapshotting", async () => {
     const path = `/tmp/vmbridge-base-${crypto.randomUUID()}.sh`;
     const previous = process.env.VMBRIDGE_BASE_SETUP_SCRIPT;
