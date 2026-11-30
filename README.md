@@ -131,6 +131,18 @@ secrets and never shown again. To add many at once, paste a `.env` file or a blo
 `export NAME=value` lines into the name field, check the list, and save them together. Names VM
 Bridge sets itself, such as `PATH`, `HOME`, `CLAUDE_CONFIG_DIR` or `GH_TOKEN`, are refused.
 
+### Custom base setup
+
+Set `VMBRIDGE_BASE_SETUP_SCRIPT` to the path of a readable, credential-free Bash
+script on the machine running VM Bridge. VM Bridge reads it at startup and runs
+it inside each new base snapshot builder after installing T3 and the agent CLIs,
+before saving the snapshot. The script's content is part of the snapshot stamp:
+restart VM Bridge after editing it to trigger a fresh build. The script is not
+run on existing VMs. Keep sign-ins, tokens, repositories, and personal files out
+of it, since a provider snapshot includes the builder's entire disk. If the
+script fails, the base build fails and the dashboard reports the error. Leave
+the variable unset for the normal base setup.
+
 ## Skills
 
 Under **Skills**, press **Add skill** to install one from skills.sh, or use the **This machine** tab

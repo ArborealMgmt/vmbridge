@@ -9,7 +9,7 @@ import { Secrets, Settings } from "../src/settings.ts";
 import { Skills } from "../src/skills.ts";
 import { Store } from "../src/store.ts";
 import type { Traffic } from "../src/traffic.ts";
-import { baseMaxAgeMs, baseSetupLimitMs, chooseBase } from "../src/vm/bases.ts";
+import { baseMaxAgeMs, baseSetupLimitMs, baseStamp, chooseBase } from "../src/vm/bases.ts";
 import { setupStamp } from "../src/vm/runtime.ts";
 import { testEncryption } from "./key.ts";
 
@@ -26,6 +26,13 @@ describe("choosing a base snapshot for a new VM", () => {
 
   test("uses a recent snapshot that holds what setup installs now", () => {
     expect(chooseBase(base, stamp, now)).toEqual({ from: "snap1", rebuild: false });
+  });
+
+  test("a changed base setup script invalidates the saved snapshot", () => {
+    expect(baseStamp("1.0.0", null)).toBe(stamp);
+    const withTools = baseStamp("1.0.0", "echo tools v1");
+    expect(chooseBase({ ...base, stamp: withTools }, withTools, now).from).toBe("snap1");
+    expect(chooseBase({ ...base, stamp: withTools }, baseStamp("1.0.0", "echo tools v2"), now).rebuild).toBe(true);
   });
 
   test("creates the plain way and rebuilds when there is none, it is out of date, or it is a week old", () => {
@@ -373,7 +380,7 @@ describe("setting up a provider", () => {
       jest.useRealTimers();
     }
     const builder = events.find((event) => event.startsWith("create"))!.slice("create ".length);
-    expect(fleet.setup("boxd")).toEqual({ state: "failed", reason: "Setup took longer than 15 minutes." });
+    expect(fleet.setup("boxd")).toEqual({ state: "failed", reason: `Setup took longer than ${baseSetupLimitMs / 60_000} minutes.` });
     await until(() => events.includes(`destroy ${builder}`));
     expect(store.base("boxd", "medium")?.builder).toBeNull();
 

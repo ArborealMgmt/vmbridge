@@ -134,7 +134,7 @@ export function envValueProblem(value: string) {
 function envFile(credentials: VmCredentials, fingerprint: string) {
   const lines = [
     `unset ${providerVars.join(" ")}`,
-    `export PATH="${root}/node/bin:${root}/npm/bin:${root}/gh/bin:$PATH"`,
+    `export PATH="${root}/node/bin:${root}/npm/bin:${root}/gh/bin:${root}/tools/bin:$PATH"`,
     // Not exported: only start-t3.sh reads it, to record what the server starts with.
     `VMBRIDGE_CREDENTIALS=${fingerprint}`,
   ];
