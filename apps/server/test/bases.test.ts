@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, jest, spyOn, test } from "bun:test";
 import { SandboxError } from "@opencoredev/sandbox-sdk";
+import { rmSync } from "node:fs";
 import type { AgentAuth } from "../src/agent-auth/profiles.ts";
 import { openSocket } from "../src/bun/socket.ts";
 import { openDatabase } from "../src/bun/sqlite.ts";
@@ -9,7 +10,7 @@ import { Secrets, Settings } from "../src/settings.ts";
 import { Skills } from "../src/skills.ts";
 import { Store } from "../src/store.ts";
 import type { Traffic } from "../src/traffic.ts";
-import { baseMaxAgeMs, baseSetupLimitMs, baseStamp, chooseBase } from "../src/vm/bases.ts";
+import { baseMaxAgeMs, baseSetupLimitMs, baseSetupScript, baseStamp, chooseBase } from "../src/vm/bases.ts";
 import { setupStamp } from "../src/vm/runtime.ts";
 import { testEncryption } from "./key.ts";
 
@@ -33,6 +34,17 @@ describe("choosing a base snapshot for a new VM", () => {
     const withTools = baseStamp("1.0.0", "echo tools v1");
     expect(chooseBase({ ...base, stamp: withTools }, withTools, now).from).toBe("snap1");
     expect(chooseBase({ ...base, stamp: withTools }, baseStamp("1.0.0", "echo tools v2"), now).rebuild).toBe(true);
+  });
+
+  test("reads the operator's script at startup and rejects a missing file", async () => {
+    const path = `/tmp/vmbridge-base-${crypto.randomUUID()}.sh`;
+    try {
+      await Bun.write(path, "echo installed\n");
+      expect(baseSetupScript(path)).toBe("echo installed\n");
+    } finally {
+      rmSync(path, { force: true });
+    }
+    expect(() => baseSetupScript(path)).toThrow("Cannot read base setup script");
   });
 
   test("creates the plain way and rebuilds when there is none, it is out of date, or it is a week old", () => {

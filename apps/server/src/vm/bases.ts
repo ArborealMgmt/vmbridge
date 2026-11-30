@@ -1,6 +1,5 @@
 import { SandboxError } from "@opencoredev/sandbox-sdk";
 import { createHash } from "node:crypto";
-import { readFileSync } from "node:fs";
 import type { ProviderId, ProviderSetup, VmSize } from "@vmbridge/contracts";
 import { providers, type Driver } from "../providers/index.ts";
 import type { BaseSnapshot, Store } from "../store.ts";
@@ -20,7 +19,11 @@ export const baseSetupLimitMs = 30 * 60_000;
 /** Optional host-side, credential-free script run only while building a new base snapshot. Restart to reload it. */
 export function baseSetupScript(path = process.env.VMBRIDGE_BASE_SETUP_SCRIPT): string | null {
   if (!path) return null;
-  const script = readFileSync(path, "utf8");
+  // This module is also bundled for Cloudflare Workers, which have no host filesystem.
+  if (typeof Bun === "undefined") throw new Error("A base setup script requires the local VMBridge server.");
+  const read = Bun.spawnSync({ cmd: ["cat", path], stdout: "pipe", stderr: "pipe" });
+  if (read.exitCode !== 0) throw new Error(`Cannot read base setup script ${path}: ${read.stderr.toString().trim()}`);
+  const script = read.stdout.toString();
   if (!script.trim()) throw new Error(`Base setup script is empty: ${path}`);
   return script;
 }
