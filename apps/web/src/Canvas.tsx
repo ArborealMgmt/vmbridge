@@ -192,7 +192,7 @@ function CloudflareUpdate({ version }: { version: string }) {
   const commands = [
     "git clone https://github.com/YOUR-NAME/YOUR-REPOSITORY.git vmbridge-worker",
     "cd vmbridge-worker",
-    `git fetch --no-tags https://github.com/vkpdeveloper/vmbridge.git refs/tags/v${version}`,
+    `git fetch --no-tags https://github.com/ArborealMgmt/vmbridge.git refs/tags/v${version}`,
     "git read-tree -u --reset FETCH_HEAD",
     "git checkout HEAD -- wrangler.jsonc",
     `git commit -m "VM Bridge ${version}"`,

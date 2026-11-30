@@ -157,10 +157,10 @@ export const providers: Provider[] = [
   },
 ];
 
-export const github = "https://github.com/vkpdeveloper/vmbridge";
+export const github = "https://github.com/ArborealMgmt/vmbridge";
 /** Cloudflare's deploy flow for this repository; docs/cloudflare.md walks through it. */
 export const deployToCloudflare = `https://deploy.workers.cloudflare.com/?url=${github}`;
-export const install = `curl -fsSL https://raw.githubusercontent.com/vkpdeveloper/vmbridge/main/install.sh | sh`;
+export const install = `curl -fsSL https://raw.githubusercontent.com/ArborealMgmt/vmbridge/main/install.sh | sh`;
 
 export const commands = [
   { command: "vmbridge", args: "[run] [--host <address>] [--port 3774]", does: "Start in this terminal" },

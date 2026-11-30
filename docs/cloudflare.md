@@ -30,7 +30,7 @@ version (1.2.0 here):
 ```sh
 git clone https://github.com/YOUR-NAME/YOUR-REPOSITORY.git vmbridge-worker
 cd vmbridge-worker
-git fetch --no-tags https://github.com/vkpdeveloper/vmbridge.git refs/tags/v1.2.0
+git fetch --no-tags https://github.com/ArborealMgmt/vmbridge.git refs/tags/v1.2.0
 git read-tree -u --reset FETCH_HEAD
 git checkout HEAD -- wrangler.jsonc
 git commit -m "VM Bridge 1.2.0"

@@ -10,6 +10,9 @@ you pay only your cloud provider for the VMs.
 
 Website and docs: [vmbridge.ordinity.com](https://vmbridge.ordinity.com)
 
+This is Arboreal's fork for staff sandboxes. The website belongs to upstream;
+use the installer and release links in this repository for this fork's binary.
+
 - Use several providers at once: boxd, Instabox, Daytona, Boat, Railway, E2B, Freestyle,
   Superserve and Kubi. New VMs go to your default provider, or to the one you pick for a repository.
 - `vb opencode` opens OpenCode in your terminal while the agent works in its own worktree on a VM,
@@ -45,10 +48,13 @@ Website and docs: [vmbridge.ordinity.com](https://vmbridge.ordinity.com)
 
 ## Install
 
+Arboreal's fork and release maintenance are documented in
+[docs/arboreal-fork.md](docs/arboreal-fork.md).
+
 macOS and Linux:
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/vkpdeveloper/vmbridge/main/install.sh | sh
+curl -fsSL https://raw.githubusercontent.com/ArborealMgmt/vmbridge/main/install.sh | sh
 ```
 
 This installs one `vmbridge` file in `~/.local/bin` (set `VMBRIDGE_INSTALL_DIR` to change it), and
@@ -67,7 +73,7 @@ Or run it on Cloudflare, with no machine of your own: see [Cloudflare Workers](#
 Each release file is signed with a build attestation that ties it to the GitHub Actions run and commit that built it. To check an installed file with the [GitHub CLI](https://cli.github.com):
 
 ```sh
-gh attestation verify "${VMBRIDGE_INSTALL_DIR:-$HOME/.local/bin}/vmbridge" --repo vkpdeveloper/vmbridge
+gh attestation verify "${VMBRIDGE_INSTALL_DIR:-$HOME/.local/bin}/vmbridge" --repo ArborealMgmt/vmbridge
 ```
 
 ## Get started
@@ -130,6 +136,18 @@ Sleeping VMs apply it when they wake, before serving anything. Values are stored
 secrets and never shown again. To add many at once, paste a `.env` file or a block of
 `export NAME=value` lines into the name field, check the list, and save them together. Names VM
 Bridge sets itself, such as `PATH`, `HOME`, `CLAUDE_CONFIG_DIR` or `GH_TOKEN`, are refused.
+
+### Custom base setup
+
+Set `VMBRIDGE_BASE_SETUP_SCRIPT` to the path of a readable, credential-free Bash
+script on the machine running VM Bridge. VM Bridge reads it at startup and runs
+it inside each new base snapshot builder after installing T3 and the agent CLIs,
+before saving the snapshot. The script's content is part of the snapshot stamp:
+restart VM Bridge after editing it to trigger a fresh build. The script is not
+run on existing VMs. Keep sign-ins, tokens, repositories, and personal files out
+of it, since a provider snapshot includes the builder's entire disk. If the
+script fails, the base build fails and the dashboard reports the error. Leave
+the variable unset for the normal base setup.
 
 ## Skills
 
@@ -241,7 +259,7 @@ update the dashboard tunnel to match. The tunnel's config and credentials live i
 
 ## Cloudflare Workers
 
-[![Deploy to Cloudflare](https://deploy.workers.cloudflare.com/button)](https://deploy.workers.cloudflare.com/?url=https://github.com/vkpdeveloper/vmbridge)
+[![Deploy to Cloudflare](https://deploy.workers.cloudflare.com/button)](https://deploy.workers.cloudflare.com/?url=https://github.com/ArborealMgmt/vmbridge)
 
 The button copies VM Bridge to your GitHub account and runs it on your Cloudflare account. The free
 Workers plan is usually enough: VM Bridge uses most of its daily Durable Object time, so an account
