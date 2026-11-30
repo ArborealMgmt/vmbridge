@@ -10,6 +10,9 @@ you pay only your cloud provider for the VMs.
 
 Website and docs: [vmbridge.ordinity.com](https://vmbridge.ordinity.com)
 
+This is Arboreal's fork for staff sandboxes. The website belongs to upstream;
+use the installer and release links in this repository for this fork's binary.
+
 - Use several providers at once: boxd, Instabox, Daytona, Boat, Railway, E2B, Freestyle,
   Superserve and Kubi. New VMs go to your default provider, or to the one you pick for a repository.
 - `vb opencode` opens OpenCode in your terminal while the agent works in its own worktree on a VM,
