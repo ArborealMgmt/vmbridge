@@ -8,6 +8,8 @@ import { opencodeConfigPath, screenToolsFiles, screenToolsSetup, type ScreenTool
 export const root = "/workspace/.vmbridge";
 /** Tool directories available to T3 and every agent shell. No credentials are held in this path. */
 export const managedToolPath = `${root}/node/bin:${root}/npm/bin:${root}/gh/bin:${root}/tools/bin`;
+export const managedNodeVersion = "24.20.0";
+const managedNodeReady = `[ "$(${root}/node/bin/node --version 2>/dev/null || true)" = v${managedNodeVersion} ]`;
 export const t3Port = 3773;
 export const t3DataDir = `${root}/t3`;
 /** VM Bridge clones each project's repository here. */
@@ -192,7 +194,7 @@ export const openCodeCli = `${openCodeDir}/cli/bin/opencode`;
 export const installOpenCodeCli = `(command -v flock >/dev/null && flock 9; ${openCodeCli} --version 2>/dev/null | grep -qxF "opencode v${openCodeCliVersion}" || npm install -g --prefix ${openCodeDir}/cli --cache ${openCodeDir}/npm-cache --no-audit --no-fund --loglevel=error @opencode/cli@${openCodeCliVersion} >&2) 9>${openCodeDir}/cli.lock`;
 
 /**
- * Idempotent: installs Node when missing, the exact `t3` version, the agent CLIs, gh, and Git access. Connecting skips
+ * Idempotent: installs the pinned Node and `t3` versions, the agent CLIs, gh, and Git access. Connecting skips
  * it while the VM's stamp matches, so changing this text makes every VM run it once more.
  */
 const setupScript = `#!/bin/bash
@@ -225,17 +227,26 @@ if ! "$root/gh/bin/gh" --version 2>/dev/null | grep -Fq "version $ghversion "; t
 fi
 mkdir -p "$root/gh-config"
 
-# t3 needs Node 20.11 or later (import.meta.dirname). E2B's base image has 20.9.
-node_ok() {
-  command -v node >/dev/null || return 1
-  node -e 'const [major, minor] = process.versions.node.split(".").map(Number); process.exit(major > 20 || (major === 20 && minor >= 11) ? 0 : 1)'
-}
-if ! node_ok; then
-  case "$(uname -m)" in x86_64) arch=x64 ;; aarch64|arm64) arch=arm64 ;; *) echo "unsupported CPU" >&2; exit 70 ;; esac
-  base=https://nodejs.org/dist/latest-v22.x
-  file="$(fetch "$base/SHASUMS256.txt" | awk -v a="linux-$arch.tar.gz" '$2 ~ a { print $2 }')"
-  rm -rf "$root/node" && mkdir -p "$root/node"
-  fetch "$base/$file" | tar -xz -C "$root/node" --strip-components=1
+if ! ${managedNodeReady}; then
+  (
+    if command -v flock >/dev/null; then flock 9; fi
+    if ${managedNodeReady}; then exit 0; fi
+    case "$(uname -m)" in
+      x86_64) arch=x64; checksum=855d581f8a4eb1a8117e3426de25fe02770592febcfb31369aee1ffbfee9e8ec ;;
+      aarch64|arm64) arch=arm64; checksum=3515603e2487879a39bc75716f1a2affd027500c64ba50e845cf72cb33219013 ;;
+      *) echo "Unsupported CPU for managed Node ${managedNodeVersion}" >&2; exit 70 ;;
+    esac
+    stage="$(mktemp -d "$root/node.XXXXXX")"
+    trap 'if [ -e "$stage/previous" ] || [ -L "$stage/previous" ]; then mv -T "$stage/previous" "$root/node" || exit 1; fi; rm -rf "$stage"' EXIT
+    fetch "https://nodejs.org/dist/v${managedNodeVersion}/node-v${managedNodeVersion}-linux-$arch.tar.gz" > "$stage/node.tar.gz"
+    printf '%s  %s\\n' "$checksum" "$stage/node.tar.gz" | sha256sum -c - >/dev/null
+    mkdir "$stage/unpacked"
+    tar -xzf "$stage/node.tar.gz" -C "$stage/unpacked" --strip-components=1
+    [ "$("$stage/unpacked/bin/node" --version)" = v${managedNodeVersion} ]
+    if [ -e "$root/node" ] || [ -L "$root/node" ]; then mv -T "$root/node" "$stage/previous"; fi
+    mv -T "$stage/unpacked" "$root/node"
+    trap 'rm -rf "$stage"' EXIT
+  ) 9>"$root/node-install.lock"
 fi
 
 if ! command -v git >/dev/null; then
@@ -281,13 +292,14 @@ wait "$t3_pid"
 
 git config --global --get-all include.path | grep -Fxq "$root/gitconfig" || git config --global --add include.path "$root/gitconfig"
 
-# Shells opened on the VM, such as over SSH, get what T3 and its agents get. Shells under T3 already have it, as their
-# turn started with it, so a change waiting for a busy VM does not reach a turn halfway.
+# Shells opened on the VM get the managed tools. A login shell can reset PATH even when it inherited T3's environment.
 line='[ -n "\${T3CODE_HOME:-}" ] || [ ! -r ${root}/env ] || . ${root}/env'
+path_line='case "$PATH" in ${root}/node/bin|${root}/node/bin:*) ;; *) export PATH="${managedToolPath}:$PATH" ;; esac'
 for rc in .profile .bashrc .bash_profile .bash_login; do
   file="$HOME/$rc"
   case "$rc" in .bash_profile|.bash_login) [ -f "$file" ] || continue ;; esac
   grep -Fqsx "$line" "$file" || printf '\\n%s\\n' "$line" >> "$file"
+  grep -Fqsx "$path_line" "$file" || printf '\\n%s\\n' "$path_line" >> "$file"
 done
 
 printf '%s' "$stamp" > ${setupStampPath}
@@ -488,8 +500,8 @@ export async function prepareVm(box: Box, t3Version: string, credentials: VmCred
     writes({ ...files, ...(tools ? screenToolsFiles(tools) : {}), [`${root}/setup.sh`]: setupScript, [`${root}/start-t3.sh`]: startScript }),
     `rm -f ${removed.join(" ")}`,
     `. ${root}/env`,
-    // Setup's output goes to stderr: stdout is the report below. A VM that lost T3 since its stamp runs setup again.
-    `if [ "$(cat ${setupStampPath} 2>/dev/null)" != ${quote(stamp)} ] || ! command -v t3 >/dev/null; then bash ${root}/setup.sh ${quote(t3Version)} ${quote(stamp)} >&2; fi`,
+    // Setup's output goes to stderr. Repair tools missing or changed since the recorded setup.
+    `if [ "$(cat ${setupStampPath} 2>/dev/null)" != ${quote(stamp)} ] || ! command -v t3 >/dev/null || ! ${managedNodeReady}; then bash ${root}/setup.sh ${quote(t3Version)} ${quote(stamp)} >&2; fi`,
     // Outside setup, as it follows the sign-ins rather than the image. Only with a sign-in: without one the CLI is not
     // installed, and T3 would list OpenCode as broken.
     `if [ -n "\${OPENCODE_API_KEY:-}" ]; then`,
