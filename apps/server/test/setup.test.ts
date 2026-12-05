@@ -3,7 +3,7 @@ import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSyn
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { Box } from "../src/providers/index.ts";
-import { prepareVm, setupStamp, t3Port, type VmCredentials } from "../src/vm/runtime.ts";
+import { managedNodeVersion, prepareVm, setupStamp, t3Port, type VmCredentials } from "../src/vm/runtime.ts";
 
 // A curl that logs every URL and answers only GitHub CLI release downloads, with a fake gh of the asked version,
 // and only when GH_DOWNLOADS is set. Everything else fails, as GitHub's API does for anonymous calls from boxd.
@@ -63,7 +63,11 @@ beforeEach(() => {
     chmodSync(join(bin, name), 0o755);
   }
   // The binary itself: a version manager's shim may need more of the environment than these tests give it.
-  symlinkSync(Bun.spawnSync(["node", "-p", "process.execPath"]).stdout.toString().trim(), join(bin, "node"));
+  const node = Bun.spawnSync(["node", "-p", "process.execPath"]).stdout.toString().trim();
+  symlinkSync(node, join(bin, "node"));
+  // Model an image with managed Node already installed. Keep real Node behavior for the rest of the setup.
+  mkdirSync(vmFile("node/bin"), { recursive: true });
+  writeFileSync(vmFile("node/bin/node"), `#!/bin/sh\nif [ "$1" = --version ]; then echo v${managedNodeVersion}; else exec ${JSON.stringify(node)} "$@"; fi\n`, { mode: 0o755 });
   // Only the fakes and the system's own tools, so agent CLIs installed on this machine do not count.
   env = { PATH: `${bin}:/usr/bin:/bin`, HOME: dir, CURL_LOG: join(dir, "curl.log"), NPM_LOG: join(dir, "npm.log") };
 });
