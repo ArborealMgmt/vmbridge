@@ -3,7 +3,7 @@ import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSyn
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { Box } from "../src/providers/index.ts";
-import { managedNodeVersion, prepareVm, setupStamp, t3Port, type VmCredentials } from "../src/vm/runtime.ts";
+import { managedNodeVersion, prepareVm, setupStamp, startT3, t3Port, type VmCredentials } from "../src/vm/runtime.ts";
 
 // A curl that logs every URL and answers only GitHub CLI release downloads, with a fake gh of the asked version,
 // and only when GH_DOWNLOADS is set. Everything else fails, as GitHub's API does for anonymous calls from boxd.
@@ -99,6 +99,33 @@ afterEach(() => {
 
 const log = (name: string) => (existsSync(join(dir, name)) ? readFileSync(join(dir, name), "utf8").trim().split("\n") : []);
 const vmFile = (path: string) => join(dir, ".vmbridge", path);
+
+test("waits inside an Instabox guest for T3 to answer at startup and after a restart", async () => {
+  mkdirSync(vmFile("t3"), { recursive: true });
+  writeFileSync(vmFile("env"), "");
+  const calls: string[] = [];
+  const instabox = {
+    ...box,
+    provider: "instabox",
+    start: async (_command: string, options: { name: string }) => {
+      expect(options).toEqual({ name: "t3" });
+      calls.push("start");
+      setTimeout(() => { t3Up = true; }, 250);
+    },
+    process: () => ({
+      stop: async () => {
+        calls.push("stop");
+        t3Up = false;
+      },
+    }),
+    files: { read: async () => "fingerprint" },
+  } as unknown as Box;
+  const started = { descriptor: { orchestrationProtocolVersion: 2 }, token: "session", credentials: "fingerprint" };
+
+  expect(await startT3(instabox, "session", false, { descriptor: null, credentials: null })).toEqual(started);
+  expect(await startT3(instabox, "session", true)).toEqual(started);
+  expect(calls).toEqual(["start", "stop", "start"]);
+});
 
 describe("VM setup", () => {
   test("on a Kubi VM, installs the agents' screen tools and registers them with Claude Code, Codex and OpenCode", async () => {

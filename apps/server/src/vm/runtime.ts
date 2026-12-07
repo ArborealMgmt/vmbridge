@@ -332,7 +332,20 @@ exec t3 --base-dir ${t3DataDir} --host 0.0.0.0 --port ${t3Port} --no-browser
 
 /** Prints T3's environment descriptor, or exits 1 when no server answers. */
 const probeScript = `fetch("http://127.0.0.1:${t3Port}/.well-known/t3/environment",{signal:AbortSignal.timeout(10000)}).then(r=>r.ok?r.text():Promise.reject()).then(t=>process.stdout.write(t),()=>process.exit(1))`;
-const probe = `. ${root}/env && node -e ${quote(probeScript)}`;
+const waitProbeScript = `(async () => {
+  const deadline = Date.now() + Number(process.argv[1]);
+  while (Date.now() < deadline) {
+    const text = await fetch("http://127.0.0.1:${t3Port}/.well-known/t3/environment", {
+      signal: AbortSignal.timeout(Math.min(2500, Math.max(1, deadline - Date.now()))),
+    }).then(r => r.ok ? r.text() : null).catch(() => null);
+    if (text) {
+      process.stdout.write(text);
+      return;
+    }
+    await new Promise(resolve => setTimeout(resolve, 500));
+  }
+  process.exitCode = 1;
+})();`;
 
 /** T3's settings file, which it reloads whenever the file changes. */
 const t3SettingsPath = `${t3DataDir}/userdata/settings.json`;
@@ -572,29 +585,35 @@ export interface T3Server {
  * again. Only safe while nothing runs on the VM. `found` is what `prepareVm` found, which saves probing again.
  */
 export async function startT3(box: Box, token: string | null, restart = false, found?: T3Status): Promise<T3Server> {
+  // Instabox's preview readiness can report a closed port after T3 has started. The gateway still connects
+  // through the preview once T3 answers this check inside the guest.
+  const localReadiness = box.provider === "instabox";
+  const readyTimeoutMs = 120_000;
+  const start = () => box.start(`bash ${root}/start-t3.sh`, {
+    name: "t3",
+    ...(!localReadiness && { ready: { http: { port: t3Port, path: "/.well-known/t3/environment" } }, readyTimeoutMs }),
+  });
+  const restartProcess = () => localReadiness
+    ? box.process("t3").stop().then(start)
+    : box.process("t3").restart();
+  const readyDescriptor = () => probeT3(box, localReadiness ? readyTimeoutMs : 0);
   let descriptor = found ? found.descriptor : await probeT3(box);
   // What the VM recorded holds until the server starts again here. Undefined: read it below.
   let credentials = found?.credentials;
   if (descriptor && restart) {
     // A failed restart leaves the old server answering, or none, which the start below handles.
-    await box.process("t3").restart().catch(() => {});
-    descriptor = await probeT3(box);
+    descriptor = await restartProcess().then(readyDescriptor, () => probeT3(box));
     credentials = undefined;
   }
   if (!descriptor) {
-    const options = {
-      name: "t3",
-      ready: { http: { port: t3Port, path: "/.well-known/t3/environment" } },
-      readyTimeoutMs: 120_000,
-    };
     try {
-      await box.start(`bash ${root}/start-t3.sh`, options);
+      await start();
     } catch (error) {
       // A record left by a server that stopped answering: replace it.
       if (!(error instanceof Error && error.message.includes("already running"))) throw error;
-      await box.process("t3").restart();
+      await restartProcess();
     }
-    descriptor = await probeT3(box);
+    descriptor = await readyDescriptor();
     if (!descriptor) throw new Error("The T3 server started but does not answer. See its log in the VM.");
     credentials = undefined;
   }
@@ -609,8 +628,9 @@ export async function startT3(box: Box, token: string | null, restart = false, f
   return { descriptor: JSON.parse(descriptor) as T3Server["descriptor"], token, credentials };
 }
 
-async function probeT3(box: Box) {
-  const answer = await box.run(probe, { timeoutMs: 15_000 });
+async function probeT3(box: Box, waitMs = 0) {
+  const program = waitMs ? `${quote(waitProbeScript)} ${waitMs}` : quote(probeScript);
+  const answer = await box.run(`. ${root}/env && node -e ${program}`, { timeoutMs: waitMs + 15_000 });
   return answer.ok ? answer.stdout : null;
 }
 
