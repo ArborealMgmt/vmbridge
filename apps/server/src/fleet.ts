@@ -1047,16 +1047,17 @@ export class Fleet extends EventEmitter<FleetEvents> {
    * after VM Bridge restarts, it makes one from a preview of OpenCode's port, which fails its requests while nothing listens.
    */
   async runningOpenCode(vmId: string): Promise<OpenCodeServer | null> {
-    const vm = this.store.vm(vmId);
     const box = this.machineReady(vmId) ? this.boxes.get(vmId) : undefined;
-    const password = vm?.opencodePassword;
-    if (!vm || !box || !password) return null;
+    if (!box) return null;
     const flight = this.opencodes.get(vmId);
     // A start still under way loses to `null`, which is listed second. One that finished wins, being listed first.
     const started = flight ? await Promise.race([flight, null]).catch(() => null) : null;
     if (started && !started.expiring) return started;
     const kept = await this.openCodeReaders.get(box)?.catch(() => null);
     if (kept && !kept.expiring) return kept;
+    const vm = this.store.vm(vmId);
+    const password = vm?.opencodePassword;
+    if (!vm || !password) return null;
     const driver = this.driver(vm.provider);
     const reader = (driver.preview ? driver.preview(box, opencodePort) : box.preview(opencodePort)).then(
       (preview) => new OpenCodeServer(vmId, preview, password, this.openSocket),
@@ -1090,11 +1091,13 @@ export class Fleet extends EventEmitter<FleetEvents> {
     try {
       // OpenCode outlives VM Bridge, so after a restart it may run already: one request through the preview says so,
       // where the start program takes several. Not on a machine just woken from a sleep that ended it.
-      if (vm.opencodePassword && !this.restarted.has(box)) {
+      // Only the first start after a boot without retained memory can assume the previous process is gone.
+      const freshBoot = this.restarted.delete(box);
+      if (vm.opencodePassword && !freshBoot) {
         const running = new OpenCodeServer(vmId, await preview, password, this.openSocket);
         if (await running.answers()) return running;
       }
-      const deferred = await startOpenCode(box, password, checkout, detail);
+      const deferred = await startOpenCode(box, password, checkout, detail, freshBoot);
       this.traffic.record({ kind: "provider", operation: "start OpenCode", vmId, status: "ok", durationMs: Math.round(performance.now() - started) });
       return new OpenCodeServer(vmId, await preview, password, this.openSocket, deferred ? Date.now() + 60_000 : undefined);
     } catch (error) {

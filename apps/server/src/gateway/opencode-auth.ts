@@ -26,10 +26,10 @@ export function authenticate(store: Store, projectId: string | null, credential:
   if (!credential.startsWith("vmb1.")) {
     if (projectId === null) {
       const id = store.openCodeProject(credential);
-      return id ? { projectId: id, worktree: null } : null;
+      return id ? { projectId: id, worktree: null, expires: Infinity } : null;
     }
     const password = store.openCodePassword(projectId);
-    return password && same(credential, password) ? { projectId, worktree: null } : null;
+    return password && same(credential, password) ? { projectId, worktree: null, expires: Infinity } : null;
   }
 
   const [, payload, mac, extra] = credential.split(".");

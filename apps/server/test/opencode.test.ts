@@ -8,6 +8,7 @@ import { issueSession, projectHost } from "../src/gateway/opencode-auth.ts";
 import { Store } from "../src/store.ts";
 import { Traffic } from "../src/traffic.ts";
 import { OpenCodeServer } from "../src/vm/opencode.ts";
+import { openCodeCliVersion } from "../src/vm/runtime.ts";
 import { testEncryption } from "./key.ts";
 
 const projectPassword = "project-pass-1";
@@ -25,6 +26,9 @@ const vm = Bun.serve({
   async fetch(request) {
     const url = new URL(request.url);
     asked.push({ path: url.pathname + url.search, headers: request.headers });
+    if (url.pathname === "/api/info" && url.searchParams.has("probe")) {
+      return Response.json({ version: openCodeCliVersion, pid: 123, urls: [url.origin] });
+    }
     if (url.pathname === "/api/experimental/machine/file/ticket") {
       return Response.json({ data: { url: "/api/experimental/machine/file/read?ticket=file-ticket", expires: Date.now() + 60_000 } });
     }
@@ -326,6 +330,21 @@ describe("OpenCode gateway", () => {
     const { code } = gateway.pairingCode("p1");
     gateway.disconnect("p1");
     expect((await send(gateway, `/opencode/p1/auth/connect/${code}`)).status).toBe(401);
+  });
+
+  test("only the pending health check uses the wake probe, with the project address", async () => {
+    const { gateway, fleet } = setup({ awake: false });
+    const running = new OpenCodeServer("vm1", { url: `http://127.0.0.1:${vm.port}/?probe` }, vmPassword, openSocket);
+    let resumed = false;
+    fleet.opencode = async () => {
+      if (!resumed) resumed = await running.answers();
+      return running;
+    };
+    const info = () => send(gateway, "/opencode/p1/api/info", { headers: { authorization: basic(projectPassword) } });
+    expect(await (await info()).json()).toMatchObject({ pid: 123, urls: ["http://bridge.test/opencode/p1"] });
+    expect(asked).toHaveLength(1);
+    expect((await info()).status).toBe(200);
+    expect(asked).toHaveLength(2);
   });
 
   test("holds a request while the VM wakes", async () => {
@@ -656,6 +675,17 @@ describe("OpenCode gateway", () => {
     expect(calls.forgot).toBe(0);
     gateway.disconnect("p1");
     expect((await send(gateway, path)).status).toBe(401);
+  });
+
+  test("a ticket cannot outlive its project password, even before the gateway closes open connections", async () => {
+    const { gateway, store } = setup();
+    const headers = { authorization: basic(projectPassword) };
+    const ticket = await send(gateway, "/api/experimental/machine/file/ticket", { method: "POST", headers });
+    expect(await ticket.json()).toMatchObject({ data: { url: "/api/experimental/machine/file/read?ticket=file-ticket" } });
+    store.setOpenCodePassword("p1", "rotated");
+    const read = await send(gateway, "/api/experimental/machine/file/read?ticket=file-ticket");
+    expect(read.status).toBe(401);
+    expect(asked).toHaveLength(1);
   });
 
   test("browser upgrades forward only the attachment headers and leave machine authentication to OpenCode", async () => {

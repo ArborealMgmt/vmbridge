@@ -173,6 +173,7 @@ function assignments<T extends object>(fields: Record<string, string>, update: T
 export class Store {
   /** Projects are read on every routed frame for path rewriting, so they are kept in memory. */
   private projectCache: { rows: ProjectRow[]; byId: Map<string, ProjectRow> } | null = null;
+  private readonly openCodeGrants = new Map<string, symbol>();
   private openCodeOwners: Map<string, string> | null = null;
 
   constructor(
@@ -349,9 +350,20 @@ export class Store {
     return this.openCodeOwners.get(this.encryption.fingerprint(password)) ?? null;
   }
 
+  /** After authentication, a wake or ticket exchange can check for rotation without decrypting the password again. */
+  openCodeGrant(projectId: string) {
+    let grant = this.openCodeGrants.get(projectId);
+    if (!grant) {
+      grant = Symbol();
+      this.openCodeGrants.set(projectId, grant);
+    }
+    return grant;
+  }
+
   setOpenCodePassword(projectId: string, password: string | null) {
     const sealed = password && this.encryption.seal(password, `project:${projectId}:opencodePassword`);
     this.db.run("UPDATE projects SET opencode_password = ? WHERE id = ?", sealed, projectId);
+    this.openCodeGrants.delete(projectId);
     this.openCodeOwners = null;
   }
 
@@ -421,6 +433,7 @@ export class Store {
 
   deleteProject(id: string) {
     this.db.run("DELETE FROM projects WHERE id = ?", id);
+    this.openCodeGrants.delete(id);
     this.openCodeOwners = null;
     this.projectCache = null;
   }

@@ -74,7 +74,7 @@ const machineFile = "/api/experimental/machine/file/read";
 const ticketRoute = (path: string) => ticketed.some((pattern) => pattern.test(path)) || path === machineFile;
 const issuesTicket = /^\/api\/(?:pty\/[\w-]+\/connect-token|experimental\/(?:persistent-pty\/[\w-]+\/connect-token|client-mcp\/token|machine\/file\/ticket))$/;
 type Destination = { projectId: string; worktree: Worktree | null };
-type Ticket = Destination & { vmId: string; expires: number };
+type Ticket = Destination & { vmId: string; expires: number; grant: symbol };
 /**
  * Where OpenCode's clients trade a pairing code for a password. VM Bridge answers it, at the root too: OpenCode's phone
  * app takes only an address without a path, and the code says which project it is for.
@@ -204,13 +204,19 @@ const eventFrame = (event: object) => `data: ${JSON.stringify({ id: `evt_${rando
 const toastFrame = (directory: string, message: string) =>
   eventFrame({ created: Date.now(), type: "tui.toast.show", location: { directory }, data: { title: "VM Bridge", message, variant: "info", duration: 5_000 } });
 
-/** An event stream's frames, each a whole event, so nothing VM Bridge adds can land inside one. */
+/** Separate the handshake. Afterwards complete frames can pass through together, without a UTF-8 round trip. */
 async function* frames(body: ReadableStream<Uint8Array>) {
   const decoder = new TextDecoder();
   let buffer = "";
+  let connected = false;
   for await (const chunk of body) {
-    buffer += decoder.decode(chunk, { stream: true }).replaceAll("\r\n", "\n");
+    if (connected && !buffer && chunk.at(-2) === 10 && chunk.at(-1) === 10) {
+      yield chunk;
+      continue;
+    }
+    buffer = (buffer + decoder.decode(chunk, { stream: true })).replaceAll("\r\n", "\n");
     for (let end = buffer.indexOf("\n\n"); end >= 0; end = buffer.indexOf("\n\n")) {
+      connected = true;
       yield buffer.slice(0, end + 2);
       buffer = buffer.slice(end + 2);
     }
@@ -359,7 +365,7 @@ export class OpenCodeGateway {
   async fetch(request: Request, relay: WatchUpgrade): Promise<Response | undefined> {
     const started = performance.now();
     const seen: Seen = {};
-    const response = await this.route(request, relay, seen).catch((error: unknown) => {
+    const response = await this.route(request, relay, seen, started).catch((error: unknown) => {
       seen.failure = message(error);
       // These say what to change in VM Bridge. Any other error goes out as a fixed text, as a provider's or the VM's
       // own could name the VM's address.
@@ -428,16 +434,16 @@ export class OpenCodeGateway {
   // workspace references are already unambiguous and must keep their own locations.
   private atFolder(path: string, folder: string) {
     const [pathname, search] = path.split("?");
-    const query = new URLSearchParams(search);
-    if (query.has(locationKey) || query.has("location[workspace]")) return path;
     const scoped =
       /^\/api\/(?:location$|agent|plugin|model|provider|integration|mcp|form|permission\/request|fs|command|skill|rpc|pty|shell|reference|vcs|debug\/location|websearch|config$|experimental\/(?:integration|mcp|client-mcp|fs|skill|artifacts|usage|flag|browser\/tunnel))(?:\/|$)/;
     if (!scoped.test(pathname!)) return path;
+    const query = new URLSearchParams(search);
+    if (query.has(locationKey) || query.has("location[workspace]")) return path;
     query.set(locationKey, folder);
     return `${pathname}?${query}`;
   }
 
-  private async route(request: Request, relay: WatchUpgrade, seen: Seen): Promise<Response | undefined> {
+  private async route(request: Request, relay: WatchUpgrade, seen: Seen, started: number): Promise<Response | undefined> {
     const url = new URL(request.url);
     if (request.headers.get("x-forwarded-proto") === "https") url.protocol = "https:";
     const target = this.target(url);
@@ -497,7 +503,8 @@ export class OpenCodeGateway {
       seen.refusal = password ? "wrong password" : "no password";
       return unauthorized(request);
     }
-    if (!signedIn && !this.store.openCodePassword(project.id)) return unauthorized(request);
+    if (!signedIn && !issued && !this.store.openCodePassword(project.id)) return unauthorized(request);
+    const grant = issued?.grant ?? this.store.openCodeGrant(project.id);
     if (target.worktree && !project.vms.some((entry) => entry.vmId === target.worktree!.vmId)) return notFound();
     if (pathname === "/api/pair") {
       if (!signedIn || request.method !== "POST") return notFound();
@@ -588,9 +595,16 @@ export class OpenCodeGateway {
       if (waiting.length > 0) await within(Promise.all(waiting), attachWaitMs);
     }
     // Credentials can rotate during a long wake. Check again before opening either transport.
-    if (signedIn && !authenticate(this.store, project.id, password!)) {
+    if (grant !== this.store.openCodeGrant(project.id) || (identity && identity.expires <= Date.now())) {
       seen.refusal = "wrong password";
       return unauthorized(request);
+    }
+    if (info && path === "/api/info" && !origin && !upgrade && !request.signal.aborted) {
+      const data = server.takeWakeInfo(started);
+      if (data) {
+        this.touch(vmId);
+        return Response.json({ ...data, urls: [address] }, { headers: { "cache-control": "no-store" } });
+      }
     }
     if (upgrade) {
       const open = () =>
@@ -617,26 +631,30 @@ export class OpenCodeGateway {
       const data = (await response.json()) as Record<string, unknown>;
       return Response.json({ ...data, urls: [address] }, { headers: response.headers });
     }
-    if (response.ok && request.method === "POST" && issuesTicket.test(pathname)) {
-      await this.rememberTicket(response, project.id, target.worktree, vmId, password!);
+    if (identity && response.ok && request.method === "POST" && issuesTicket.test(pathname)) {
+      return this.rememberTicket(response, project.id, target.worktree, vmId, grant, identity.expires);
     }
     return response;
   }
 
-  private async rememberTicket(response: Response, projectId: string, worktree: Worktree | null, vmId: string, password: string) {
-    const result = (await response
-      .clone()
-      .json()
-      .catch(() => null)) as {
-      data?: { ticket?: string; expires_in?: number; url?: string; expires?: number };
-    } | null;
-    const data = result?.data;
+  private async rememberTicket(response: Response, projectId: string, worktree: Worktree | null, vmId: string, grant: symbol, sessionExpires: number) {
+    // Only the small ticket reply needs inspection. Read it once instead of teeing the response stream.
+    if (!response.body) return response;
+    const bytes = await response.arrayBuffer();
+    const reply = new Response(bytes, response);
+    let data: { ticket?: string; expires_in?: number; url?: string; expires?: number } | undefined;
+    try {
+      data = JSON.parse(new TextDecoder().decode(bytes))?.data;
+    } catch {
+      return reply;
+    }
     const key = data?.ticket ?? (data?.url && URL.parse(data.url, "http://vm")?.searchParams.get("ticket"));
     const now = Date.now();
-    const expires = data?.expires ?? now + (data?.expires_in ?? 0) * 1000;
-    if (!key || expires <= now || !authenticate(this.store, projectId, password)) return;
+    const expires = Math.min(sessionExpires, data?.expires ?? now + (data?.expires_in ?? 0) * 1000);
+    if (!key || !(expires > now) || grant !== this.store.openCodeGrant(projectId)) return reply;
     for (const [id, entry] of this.tickets) if (entry.expires <= now) this.tickets.delete(id);
-    this.tickets.set(key, { projectId, worktree, vmId, expires });
+    this.tickets.set(key, { projectId, worktree, vmId, expires, grant });
+    return reply;
   }
 
   // A held connection outlives the upstream subscription. Translate only the ID for this project and VM.
@@ -672,8 +690,8 @@ export class OpenCodeGateway {
     /** Ends the VM's stream while this one gets it. */
     let upstream: AbortController | null = null;
     let attaching: Promise<void> | null = null;
-    const send = (text: string) => {
-      if (!closed) controller?.enqueue(encoder.encode(text));
+    const send = (frame: string | Uint8Array) => {
+      if (!closed) controller?.enqueue(typeof frame === "string" ? encoder.encode(frame) : frame);
     };
     // Allow an awake server to supply its own handshake. A slow wake still has to beat the client timeout.
     const announce = () => {
@@ -703,7 +721,7 @@ export class OpenCodeGateway {
       const first = await events?.next().catch(() => null);
       // Without OpenCode's events, the client reloads from a stream of its own.
       if (closed) return ending.abort();
-      if (!events || !first || first.done) return close();
+      if (!events || !first || first.done || typeof first.value !== "string") return close();
       upstream = ending;
       clearTimeout(fallback);
       const event = JSON.parse(first.value.slice("data:".length)) as { type: string; data?: { stream?: string } };

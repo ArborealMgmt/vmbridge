@@ -222,12 +222,14 @@ exec ${openCodeCli} serve --hostname 0.0.0.0 --port ${opencodePort}
 `;
 
 /**
- * Asks the server on the VM itself, so it needs no preview: prints busy or idle, refused when it has another password,
+ * Asks the server on the VM itself, so it needs no preview. Prints up for a matching server during startup,
+ * busy or idle when checking activity, refused when it has another password,
  * old when it answers but is not OpenCode 2, down when nothing listens, or unknown when a request failed another way,
  * such as timing out or a server error. A different 2.x release is upgraded only when idle. The activity
  * check also returns the next scheduled run so the bridge can wake the VM in time.
  */
-const probeScript = `const auth="Basic "+Buffer.from("opencode:"+require("fs").readFileSync(process.argv[1],"utf8")).toString("base64");
+const probeAuth = `const auth="Basic "+Buffer.from("opencode:"+require("fs").readFileSync(process.argv[1],"utf8")).toString("base64");`;
+const probeScript = `${probeAuth}
 const ask=(path)=>fetch("http://127.0.0.1:${opencodePort}"+path,{headers:{authorization:auth},signal:AbortSignal.timeout(10000)});
 const json=(r)=>r.json().catch((e)=>e instanceof SyntaxError?null:undefined);
 (async()=>{
@@ -238,13 +240,14 @@ if(r.status>=500)return "unknown";
 const info=await json(r);
 if(info===undefined)return "unknown";
 if(!String(info?.version).startsWith("2."))return "old";
+// The pinned server needs no replacement. Readiness uses the same check as OpenCodeServer.answers().
+const outdated=info.version!=="${openCodeCliVersion}";
+if(!outdated && process.argv[2]!=="activity")return "up";
 try{r=await ask("/api/session/active")}catch{return "unknown"}
 if(!r.ok)return "status "+r.status;
 const active=await json(r);
 if(!active?.data)return "unknown";
-const outdated=info.version!=="${openCodeCliVersion}";
 if(Object.keys(active.data).length)return outdated?"deferred":"busy";
-if(!outdated && !process.argv[2])return "idle";
 const list=async(path)=>{
   const response=await ask(path);
   if(response.status===403 && path==="/api/experimental/automation")return [];
@@ -257,19 +260,39 @@ const enabled=timers.filter(t=>t.status==="active");
 if(jobs.some(j=>j.status==="running") || shells.some(s=>s.status==="running") ||
    timers.some(t=>t.running) || enabled.some(t=>t.trigger?.type==="event"))return outdated?"deferred":"busy";
 const next=Math.min(...enabled.map(t=>t.nextDueAt).filter(Number.isFinite));
-if(outdated && !process.argv[2])return "upgrade";
+if(outdated && process.argv[2]!=="activity")return "upgrade";
 return Number.isFinite(next)?"idle "+next:"idle";
 })().catch(()=>"unknown").then((s)=>process.stdout.write(s))`;
 const probe = `node -e ${quote(probeScript)} ${passwordPath}`;
 
-// Five times a second for two minutes: a probe is one short request to the VM itself.
-const waitScript = `for _ in $(seq 600); do
-  state="$(${probe})"
-  case "$state" in idle|busy) exit 0 ;; refused) echo "OpenCode refused VM Bridge's password." >&2; exit 1 ;; esac
-  sleep 0.2
-done
-echo "OpenCode did not answer within 2 minutes." >&2
-exit 1`;
+// One local process handles the whole wait. Startup needs only the authenticated version check used by answers().
+const waitScript = `${probeAuth}
+const http=require("node:http");
+const started=Date.now();
+let ready=false;
+const deadline=setTimeout(()=>{console.error("OpenCode did not answer within 2 minutes.");process.exit(1)},120000);
+function poll(){
+  const req=http.get("http://127.0.0.1:${opencodePort}/api/info",{headers:{authorization:auth}},res=>{
+    if(res.statusCode===401){console.error("OpenCode refused VM Bridge's password.");process.exit(1)}
+    let text="";
+    res.setEncoding("utf8");
+    res.on("data",part=>text+=part);
+    res.on("end",()=>{
+      try{
+        if(res.statusCode===200 && JSON.parse(text).version==="${openCodeCliVersion}"){
+          ready=true;
+          clearTimeout(deadline);
+          process.stdout.write("up");
+        }
+      }catch{}
+    });
+    res.on("error",()=>{});
+  });
+  req.on("error",()=>{});
+  req.setTimeout(2000,()=>req.destroy());
+  req.on("close",()=>{if(!ready)setTimeout(poll,Date.now()-started<2000?10:200)});
+}
+poll()`;
 
 /**
  * Ends the server VM Bridge started, its whole process group from the pid file, and any other `serve` on its port, as
@@ -289,7 +312,7 @@ exit 1`;
  * or runs a different version while idle is replaced. An uncertain activity check never stops it. It runs in its
  * own session so it outlives the program. Returns true when an upgrade must wait for active work to finish.
  */
-export async function startOpenCode(box: Box, password: string, cwd: string, detail: (text: string) => void = () => {}) {
+export async function startOpenCode(box: Box, password: string, cwd: string, detail: (text: string) => void = () => {}, freshBoot = false) {
   detail("Starting OpenCode on the VM");
   const state = (
     await runProgram(
@@ -300,12 +323,17 @@ export async function startOpenCode(box: Box, password: string, cwd: string, det
         put,
         writes({ [passwordPath]: password, [startPath]: startScript }),
         `. ${root}/env`,
-        installOpenCodeCli,
-        `state="$(${probe})"; for _ in 1 2; do [ "$state" = unknown ] || break; sleep 1; state="$(${probe})"; done`,
+        // The CLI's --version starts the full runtime. Keep its successful check until the binary or pin changes.
+        `checked=${dir}/cli/checked-version
+if ! [[ -x ${openCodeCli} && "$checked" -nt ${openCodeCli} && "$(<"$checked")" == "${openCodeCliVersion}" ]]; then
+  ${installOpenCodeCli}
+  printf %s ${openCodeCliVersion} > "$checked"
+fi`,
+        freshBoot ? "state=down" : `state="$(${probe})"; for _ in 1 2; do [ "$state" = unknown ] || break; sleep 1; state="$(${probe})"; done`,
         // In a subshell, as it exits once nothing listens.
-        `case "$state" in idle|busy) echo up; exit 0 ;; deferred) echo deferred; exit 0 ;; unknown|status*) echo "Could not check OpenCode activity." >&2; exit 1 ;; down) ;; *) (\n${stopScript}\n) ;; esac`,
+        `case "$state" in up) echo up; exit 0 ;; deferred) echo deferred; exit 0 ;; unknown|status*) echo "Could not check OpenCode activity." >&2; exit 1 ;; down) ;; *) (\n${stopScript}\n) ;; esac`,
         `setsid nohup bash -c 'echo $$ > ${pidPath}; exec bash ${startPath} "$1"' _ ${quote(cwd)} > ${dir}/server.log 2>&1 < /dev/null &`,
-        waitScript.replace(/exit 0 ;;/, "echo up; exit 0 ;;"),
+        `node -e ${quote(waitScript)} ${passwordPath}`,
       ].join("\n"),
       "Starting OpenCode",
       10 * 60_000,
@@ -348,13 +376,18 @@ export class OpenCodeUnreachable extends Error {}
 
 /** The OpenCode server on one VM, reached through its preview. The VM's password and the preview never leave this class. */
 export class OpenCodeServer {
+  private readonly authorization: string;
+  private probe?: { started: number; data: Record<string, unknown> };
+
   constructor(
     readonly vmId: string,
     private readonly preview: Preview,
-    private readonly password: string,
+    password: string,
     private readonly openSocket: OpenSocket,
     private readonly recheckAt = Infinity,
-  ) {}
+  ) {
+    this.authorization = `Basic ${btoa(`opencode:${password}`)}`;
+  }
 
   /** A preview with an expiry stops working then, so a new one is fetched a minute before. */
   get expiring() {
@@ -364,7 +397,7 @@ export class OpenCodeServer {
   private headers(extra?: Headers, authenticate = true) {
     const headers = new Headers(extra);
     for (const [name, value] of Object.entries(this.preview.headers ?? {})) headers.set(name, value);
-    if (authenticate) headers.set("authorization", `Basic ${btoa(`opencode:${this.password}`)}`);
+    if (authenticate) headers.set("authorization", this.authorization);
     return headers;
   }
 
@@ -391,11 +424,26 @@ export class OpenCodeServer {
   /** Reuse only the pinned version. The startup probe defers upgrades while work is active. */
   async answers() {
     try {
+      const started = performance.now();
       const response = await this.fetch("/api/info", { headers: new Headers(), signal: AbortSignal.timeout(5000) });
-      return response.ok && ((await response.json()) as { version?: string }).version === openCodeCliVersion;
+      if (!response.ok) {
+        await response.body?.cancel();
+        return false;
+      }
+      const data = (await response.json()) as Record<string, unknown>;
+      if (data.version !== openCodeCliVersion) return false;
+      this.probe = { started, data };
+      return true;
     } catch {
       return false;
     }
+  }
+
+  /** The wake already made this GET. Only a request pending before the probe began can use its answer. */
+  takeWakeInfo(requested: number) {
+    const probe = this.probe;
+    this.probe = undefined;
+    return probe && probe.started >= requested ? probe.data : null;
   }
 
   async socket(path: string, browser?: Headers, authenticate = true): Promise<WebSocket> {

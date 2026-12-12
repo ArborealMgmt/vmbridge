@@ -20,6 +20,7 @@ const disconnected = (requestId: string): Exit => ({
 export function previewTarget(preview: Preview, path: string) {
   const base = new URL(preview.url);
   const url = new URL(path, base.origin);
+  if (!base.search) return url;
   // Some providers carry preview credentials in the query string. They replace any the client sent under the same
   // name, which would otherwise reach the provider's proxy in place of the real ones.
   for (const key of new Set(base.searchParams.keys())) url.searchParams.delete(key);
