@@ -68,8 +68,30 @@ export class AgentTools {
     const conversationVm = saves ? this.hub.store.threadVm(String(call.payload.conversationThreadId)) : null;
     if (conversationVm && conversationVm !== vmId) return fail("not-an-app");
     if (!saves && !this.hub.fleet.backend(vmId) && !running.has(state)) return fail("session-stopped");
-    const reached = await this.reach(call, vmId, saves || call.tag === "mcpApps.callTool");
-    if (reached) this.send(call, vmId, reached.backend, reached.release);
+    const release = saves || call.tag === "mcpApps.callTool" ? this.hub.fleet.lease(vmId) : () => {};
+    const id = String(call.id);
+    let interrupted = false;
+    const interrupt = () => {
+      interrupted = true;
+      release();
+    };
+    call.client.cancels.set(id, interrupt);
+    let backend: Backend;
+    try {
+      backend = await this.hub.fleet.ensure(vmId);
+    } catch (error) {
+      release();
+      // An interrupted request gets no answer, not even this failure.
+      if (interrupted) return;
+      throw error;
+    } finally {
+      if (call.client.cancels.get(id) === interrupt) call.client.cancels.delete(id);
+    }
+    if (interrupted || !call.client.open()) {
+      release();
+      return;
+    }
+    this.send(call, vmId, backend, release);
   }
 
   /**
@@ -93,9 +115,20 @@ export class AgentTools {
    */
   private async agentMcpServers(call: ToolCall) {
     const vmIds = this.hub.fleet.connected();
+    const controller = new AbortController();
+    const id = String(call.id);
+    const interrupt = () => controller.abort();
+    call.client.cancels.set(id, interrupt);
     const answers = await Promise.all(
-      vmIds.map((vmId) => this.hub.fleet.backend(vmId)?.call<{ servers?: Wire[] }>(call.tag, {}).catch(() => undefined)),
+      vmIds.map((vmId) =>
+        this.hub.fleet
+          .backend(vmId)
+          ?.call<{ servers?: Wire[] }>(call.tag, {}, undefined, controller.signal)
+          .catch(() => undefined),
+      ),
     );
+    if (call.client.cancels.get(id) === interrupt) call.client.cancels.delete(id);
+    if (controller.signal.aborted || !call.client.open()) return;
     const servers = new Map<string, Wire & { sources: Wire[] }>();
     for (const [index, found] of answers.entries()) {
       for (const server of found?.servers ?? []) {
@@ -135,36 +168,6 @@ export class AgentTools {
     answer(call, { attachments });
     // The message comes next.
     if (threadId) this.hub.prewakeThread(threadId, "image attached");
-  }
-
-  /**
-   * The VM's connection, waking it when it sleeps. Undefined once the client interrupted or left meanwhile, with nothing
-   * sent. `holds` keeps the VM awake from now until `release`.
-   */
-  private async reach(call: ToolCall, vmId: string, holds: boolean) {
-    const release = holds ? this.hub.fleet.lease(vmId) : () => {};
-    const id = String(call.id);
-    let interrupted = false;
-    call.client.cancels.set(id, () => {
-      interrupted = true;
-      release();
-    });
-    let backend: Backend;
-    try {
-      backend = await this.hub.fleet.ensure(vmId);
-    } catch (error) {
-      release();
-      // An interrupted request gets no answer, not even this failure.
-      if (interrupted) return undefined;
-      throw error;
-    } finally {
-      call.client.cancels.delete(id);
-    }
-    if (interrupted || !call.client.open()) {
-      release();
-      return undefined;
-    }
-    return { backend, release };
   }
 
   /** Sends the request to the VM as it came, and passes on what T3 answers until the client interrupts. */

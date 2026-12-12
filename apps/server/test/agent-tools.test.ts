@@ -10,7 +10,7 @@ import type { Wire } from "../src/gateway/types.ts";
 import { Settings } from "../src/settings.ts";
 import { Store } from "../src/store.ts";
 import type { Traffic } from "../src/traffic.ts";
-import type { Backend } from "../src/vm/backend.ts";
+import { Backend } from "../src/vm/backend.ts";
 import { testEncryption } from "./key.ts";
 
 const unmeasured = { get: () => null, lastDisk: () => null };
@@ -200,6 +200,21 @@ describe("MCP apps and agent tools through VM Bridge", () => {
     await interrupt(requestId);
     expect(stopped).toBe(true);
     expect(leases()).toBe(0);
+    close();
+  });
+
+  test("interrupting server discovery cancels every pending VM read and sends no late result", async () => {
+    const first = fakeVm();
+    const second = fakeVm();
+    first.backend.call = Backend.prototype.call;
+    second.backend.call = Backend.prototype.call;
+    const { request, interrupt, sent, close } = setup({ vm1: first.backend, vm2: second.backend });
+    const { requestId, handled } = request("tools.agentMcpServers", {});
+    await interrupt(requestId);
+    await handled;
+    expect(first.interrupted).toEqual(["tools.agentMcpServers"]);
+    expect(second.interrupted).toEqual(["tools.agentMcpServers"]);
+    expect(sent).toEqual([]);
     close();
   });
 
