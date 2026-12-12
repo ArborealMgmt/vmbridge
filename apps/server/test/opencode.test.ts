@@ -251,6 +251,41 @@ describe("OpenCode gateway", () => {
     expect(isOpenCodeRequest(new Request("http://bridge.test/api/session"))).toBe(false);
   });
 
+  test("root credentials and dedicated hosts follow password rotation, deletion and project creation", async () => {
+    const domain = "oc.example.com";
+    const { gateway, store } = setup({ domain });
+    const check = async (password: string, project?: string) => {
+      const host = project ? projectHost(project, domain) : "bridge.test";
+      const response = await gateway.fetch(new Request(`https://${host}/api/info`, { headers: { authorization: basic(password) } }), noUpgrade);
+      return response?.status;
+    };
+    expect(await check(projectPassword)).toBe(200);
+    expect(await check(projectPassword, "p1")).toBe(200);
+    store.setOpenCodePassword("p1", "new-password");
+    expect(await check(projectPassword)).toBe(401);
+    expect(await check("new-password")).toBe(200);
+    store.deleteProject("p1");
+    expect(await check("new-password")).toBe(401);
+    expect(await check("new-password", "p1")).toBe(404);
+    store.insertProject({ id: "new", url: "https://github.com/acme/new.git", branch: null, title: "new", createdAt: 1 });
+    store.addProjectVm("new", "vm1");
+    store.setOpenCodePassword("new", "created");
+    expect(await check("created", "new")).toBe(200);
+    expect(await check("created")).toBe(200);
+  });
+
+  test("a ready checkout skips project placement and coalesces activity writes across requests", async () => {
+    const { gateway, calls, store } = setup();
+    store.setCheckout("p1", "vm1", "/workspace/app");
+    const headers = { authorization: basic(projectPassword) };
+    for (const path of ["/api/location", "/opencode/p1/api/info", "/api/session"]) {
+      expect((await send(gateway, path, { headers })).status).toBe(200);
+    }
+    expect(calls.place).toEqual([]);
+    expect(calls.touched).toBe(1);
+    expect(asked).toHaveLength(3);
+  });
+
   test("refuses paths that would leave the one it checked, and pairing", async () => {
     const { gateway } = setup();
     for (const path of ["/opencode/p1//evil.test/x", "/opencode/p1/\\evil.test/x", "/opencode/p1/api/pair", "/opencode/p1/auth/connect"]) {

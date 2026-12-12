@@ -3,7 +3,7 @@ import type { OpenCodeWorktreeStatus, PullRequestStatus } from "@vmbridge/contra
 import { BudgetReached } from "../budget.ts";
 import { message, NoProvider, type Fleet } from "../fleet.ts";
 import { providers } from "../providers/index.ts";
-import { primaryVm, type Store } from "../store.ts";
+import { primaryVm, type ProjectRow, type Store } from "../store.ts";
 import type { Traffic } from "../traffic.ts";
 import { previewTarget } from "../vm/backend.ts";
 import { openCodeCliVersion } from "../vm/runtime.ts";
@@ -34,7 +34,7 @@ const wakingInfo = (address: string) =>
     { version: openCodeCliVersion, pid: 0, hostname: "VM Bridge", urls: [address], paths: { tmp: "/tmp/opencode" } },
     { headers: { "cache-control": "no-store" } },
   );
-/** Typing in a terminal counts as activity, but the VM's row is written at most this often for it. */
+/** HTTP requests and terminal input share one activity write per VM in this interval. */
 const touchEveryMs = 10_000;
 /** A prompt in an OpenCode session, which makes it the one `vmbridge opencode resume` opens in its worktree. */
 const promptPath = /^\/api\/session\/([\w-]{1,128})\/(?:prompt|command|shell)$/;
@@ -246,6 +246,7 @@ async function within<T>(promise: Promise<T>, ms: number): Promise<T | null> {
 const logPath = (path: string) => path.replace(/\/[a-z]{2,4}_[\w-]+/g, "/:id");
 
 interface Seen {
+  path?: string;
   vmId?: string;
   refusal?: string;
   failure?: string;
@@ -261,6 +262,7 @@ export class OpenCodeGateway {
   private readonly ends = new Map<string, AbortController>();
   private readonly relays = new Set<{ projectId: string; vmId: string; end: (code: number, reason: string) => void }>();
   private readonly held = new Set<HeldStream>();
+  private readonly hosts = new WeakMap<readonly ProjectRow[], Map<string, string>>();
   private readonly touched = new Map<string, number>();
   /** When each worktree's use was last noted, by `<project>/<name>`. */
   private readonly worktreeUses = new Map<string, number>();
@@ -364,7 +366,7 @@ export class OpenCodeGateway {
       if (error instanceof BudgetReached || error instanceof NoProvider) return problem(503, error.message);
       return problem(502, "VM Bridge could not reach OpenCode on this project's VM.");
     });
-    const logged = this.target(new URL(request.url))?.path.split("?")[0] ?? "/";
+    const logged = seen.path ?? "/";
     const path = logged.startsWith("/auth/") ? "/auth/connect/:code" : logPath(logged);
     if (seen.refusal) this.traffic.refused({ path: `OpenCode ${path}`, reason: seen.refusal });
     else if (seen.vmId) {
@@ -402,11 +404,20 @@ export class OpenCodeGateway {
         path = named[3] ?? "/";
       }
     }
-    if (dedicatedHost(url, this.domain)) {
-      const owner = this.store.projects().find((row) => projectHost(row.id, this.domain!) === url.hostname);
-      if (!owner || (projectId && owner.id !== projectId)) return null;
-      projectId = owner.id;
+    const domain = this.domain;
+    if (domain && dedicatedHost(url, domain)) {
+      // Store replaces the projects array when membership changes.
+      const projects = this.store.projects();
+      let hosts = this.hosts.get(projects);
+      if (!hosts) {
+        hosts = new Map(projects.map(({ id }) => [projectHost(id, domain), id]));
+        this.hosts.set(projects, hosts);
+      }
+      const owner = hosts.get(url.hostname);
+      if (!owner || (projectId && owner !== projectId)) return null;
+      projectId = owner;
     }
+    if (!url.search) return { projectId, worktree, path };
     const query = new URLSearchParams(url.search);
     query.delete("auth_token");
     const search = query.toString();
@@ -432,6 +443,7 @@ export class OpenCodeGateway {
     const target = this.target(url);
     if (!target) return notFound();
     const pathname = target.path.split("?")[0]!;
+    seen.path = pathname;
     // `..` in any spelling, `%2e%2e` too, or a second `//`, would leave the path VM Bridge checked.
     if (new URL(pathname, "http://vm").pathname !== pathname) return notFound();
     const code = request.method === "GET" ? connectPath.exec(pathname)?.[1] : undefined;
@@ -532,12 +544,10 @@ export class OpenCodeGateway {
       else void this.wakeVm(vmId).catch(() => {});
       return new Response(null, { status: 202, headers: { "cache-control": "no-store" } });
     }
-    const known = target.worktree?.vmId ?? primaryVm(project)?.vmId;
+    const primary = primaryVm(project);
+    const known = target.worktree?.vmId ?? primary?.vmId;
     if (issued && known !== issued.vmId) return unauthorized(request);
     if (issued && ticket && upgrade) this.tickets.delete(ticket);
-    const suffix = target.worktree ? `/w/${target.worktree.vmId}/${target.worktree.name}` : "";
-    let address = url.origin + openCodePrefix + project.id + suffix;
-    if (this.domain) address = dedicatedHost(url, this.domain) ? url.origin : "https://" + projectHost(project.id, this.domain);
     const events = request.method === "GET" && pathname === "/api/event";
     if (events && known) {
       if (target.worktree) this.noteUse(project.id, target.worktree.name, request, pathname);
@@ -550,13 +560,21 @@ export class OpenCodeGateway {
     // Neither wakes a sleeping VM: a ticket comes from a VM that was awake, and an event stream is held while it sleeps.
     const waking = signedIn && !events && !handshake && !ticketedRequest;
     let ready: Promise<{ vmId: string; server: OpenCodeServer }>;
-    if (waking) ready = target.worktree ? this.wakeVm(target.worktree.vmId) : this.wake(project.id);
-    else if (known && this.fleet.machineReady(known)) {
+    if (waking) {
+      // An existing checkout must not wait behind another VM waking under the project placement lock.
+      ready = known && (target.worktree || primary?.checkoutPath) ? this.wakeVm(known) : this.wake(project.id);
+    } else if (known && this.fleet.machineReady(known)) {
       const running = await this.fleet.runningOpenCode(known);
       if (!running) return tryAgain("OpenCode is not running on this VM.");
       ready = Promise.resolve({ vmId: known, server: running });
     } else return tryAgain("This project's VM is asleep. Send a request to wake it.");
     const info = waking && request.method === "GET" && pathname === "/api/info";
+    let address = "";
+    if (info) {
+      const suffix = target.worktree ? `/w/${target.worktree.vmId}/${target.worktree.name}` : "";
+      address = url.origin + openCodePrefix + project.id + suffix;
+      if (this.domain) address = dedicatedHost(url, this.domain) ? url.origin : "https://" + projectHost(project.id, this.domain);
+    }
     const found = await within(ready, info ? Math.min(infoWaitMs, this.wakeWaitMs) : this.wakeWaitMs);
     if (!found) return info ? wakingInfo(address) : tryAgain("This project's VM is waking. Try again in a moment.");
     const { vmId, server } = found;
@@ -565,8 +583,10 @@ export class OpenCodeGateway {
     folder ??= this.store.project(project.id)?.vms.find((entry) => entry.vmId === vmId)?.checkoutPath ?? null;
     const path = folder ? this.atFolder(target.path, folder) : target.path;
     // A prompt that woke the VM makes events the clients' held streams must see, so they reach OpenCode first.
-    const waiting = [...this.held].filter((stream) => stream.vmId === vmId && !stream.attached()).map((stream) => stream.attach(server));
-    if (waiting.length > 0) await within(Promise.all(waiting), attachWaitMs);
+    if (this.held.size) {
+      const waiting = [...this.held].filter((stream) => stream.vmId === vmId && !stream.attached()).map((stream) => stream.attach(server));
+      if (waiting.length > 0) await within(Promise.all(waiting), attachWaitMs);
+    }
     // Credentials can rotate during a long wake. Check again before opening either transport.
     if (signedIn && !authenticate(this.store, project.id, password!)) {
       seen.refusal = "wrong password";
@@ -829,7 +849,8 @@ export class OpenCodeGateway {
       headers.set(name, theirs ? `${value}; ${theirs}` : value);
     }
     const hasBody = request.method !== "GET" && request.method !== "HEAD" && request.body !== null;
-    const release = this.fleet.lease(vmId);
+    this.touch(vmId);
+    const release = this.fleet.lease(vmId, { touch: false });
     let upstream: Response;
     try {
       upstream = await fetch(target, {
@@ -910,7 +931,8 @@ export class OpenCodeGateway {
       return problem(499, "The client stopped waiting.");
     }
     // Held awake until OpenCode answers. An event stream after that counts only as its requests do.
-    const release = this.fleet.lease(vmId);
+    this.touch(vmId);
+    const release = this.fleet.lease(vmId, { touch: false });
     let upstream: Response;
     try {
       upstream = await server.fetch(

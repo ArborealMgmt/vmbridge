@@ -265,9 +265,9 @@ export class Fleet extends EventEmitter<FleetEvents> {
   }
 
   /** Holds a VM awake while a request runs. Call the result once to release. */
-  lease(vmId: string): () => void {
+  lease(vmId: string, { touch = true } = {}): () => void {
     this.leases.set(vmId, (this.leases.get(vmId) ?? 0) + 1);
-    this.touch(vmId);
+    if (touch) this.touch(vmId);
     let released = false;
     return () => {
       if (released) return;

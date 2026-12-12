@@ -172,7 +172,8 @@ function assignments<T extends object>(fields: Record<string, string>, update: T
 /** Typed access to fleet, project, and routing tables. */
 export class Store {
   /** Projects are read on every routed frame for path rewriting, so they are kept in memory. */
-  private projectCache: ProjectRow[] | null = null;
+  private projectCache: { rows: ProjectRow[]; byId: Map<string, ProjectRow> } | null = null;
+  private openCodeOwners: Map<string, string> | null = null;
 
   constructor(
     readonly db: Sql,
@@ -290,22 +291,26 @@ export class Store {
     this.projectCache = null;
   }
 
-  projects(): readonly ProjectRow[] {
+  private projectIndex() {
     if (!this.projectCache) {
+      const rows = this.db.all<Omit<ProjectRow, "vms">>(`SELECT ${projectColumns} FROM projects ORDER BY created_at`)
+        .map<ProjectRow>((project) => ({ ...project, vms: [] }));
+      const byId = new Map(rows.map((project) => [project.id, project]));
       const links = this.db.all<ProjectVm & { projectId: string }>(
         "SELECT project_id AS projectId, vm_id AS vmId, checkout_path AS checkoutPath FROM project_vms ORDER BY added_at, rowid",
       );
-      this.projectCache = this.db.all<Omit<ProjectRow, "vms">>(`SELECT ${projectColumns} FROM projects ORDER BY created_at`)
-        .map((project) => ({
-          ...project,
-          vms: links.filter((link) => link.projectId === project.id).map(({ vmId, checkoutPath }) => ({ vmId, checkoutPath })),
-        }));
+      for (const { projectId, vmId, checkoutPath } of links) byId.get(projectId)?.vms.push({ vmId, checkoutPath });
+      this.projectCache = { rows, byId };
     }
     return this.projectCache;
   }
 
+  projects(): readonly ProjectRow[] {
+    return this.projectIndex().rows;
+  }
+
   project(id: string): ProjectRow | null {
-    return this.projects().find((project) => project.id === id) ?? null;
+    return this.projectIndex().byId.get(id) ?? null;
   }
 
   insertProject(project: Omit<ProjectRow, "vms">) {
@@ -328,9 +333,26 @@ export class Store {
     return sealed ? this.encryption.open(sealed, `project:${projectId}:opencodePassword`) : null;
   }
 
+  /** Root requests have no project ID. Index only keyed fingerprints of configured passwords, never client input. */
+  openCodeProject(password: string) {
+    if (!this.openCodeOwners) {
+      const owners = new Map<string, string>();
+      const rows = this.db.all<{ id: string; sealed: string }>(
+        "SELECT id, opencode_password AS sealed FROM projects WHERE opencode_password IS NOT NULL ORDER BY created_at",
+      );
+      for (const { id, sealed } of rows) {
+        const fingerprint = this.encryption.fingerprint(this.encryption.open(sealed, `project:${id}:opencodePassword`));
+        if (!owners.has(fingerprint)) owners.set(fingerprint, id);
+      }
+      this.openCodeOwners = owners;
+    }
+    return this.openCodeOwners.get(this.encryption.fingerprint(password)) ?? null;
+  }
+
   setOpenCodePassword(projectId: string, password: string | null) {
     const sealed = password && this.encryption.seal(password, `project:${projectId}:opencodePassword`);
     this.db.run("UPDATE projects SET opencode_password = ? WHERE id = ?", sealed, projectId);
+    this.openCodeOwners = null;
   }
 
   /** Adds a VM to a project, after its existing ones. */
@@ -399,6 +421,7 @@ export class Store {
 
   deleteProject(id: string) {
     this.db.run("DELETE FROM projects WHERE id = ?", id);
+    this.openCodeOwners = null;
     this.projectCache = null;
   }
 

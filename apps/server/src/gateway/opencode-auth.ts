@@ -24,13 +24,12 @@ export function issueSession(password: string, projectId: string, worktree: Work
 
 export function authenticate(store: Store, projectId: string | null, credential: string) {
   if (!credential.startsWith("vmb1.")) {
-    const matches = (id: string) => {
-      const password = store.openCodePassword(id);
-      return password !== null && same(credential, password);
-    };
-    if (projectId !== null) return matches(projectId) ? { projectId, worktree: null } : null;
-    const id = store.projects().find((row) => matches(row.id))?.id;
-    return id ? { projectId: id, worktree: null } : null;
+    if (projectId === null) {
+      const id = store.openCodeProject(credential);
+      return id ? { projectId: id, worktree: null } : null;
+    }
+    const password = store.openCodePassword(projectId);
+    return password && same(credential, password) ? { projectId, worktree: null } : null;
   }
 
   const [, payload, mac, extra] = credential.split(".");
