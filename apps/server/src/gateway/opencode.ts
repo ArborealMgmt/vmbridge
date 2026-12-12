@@ -272,7 +272,7 @@ async function within<T>(promise: Promise<T>, ms: number): Promise<T | null> {
 /** A path as the log shows it, with OpenCode's IDs, such as ses_..., folded. */
 const logPath = (path: string) => path.replace(/\/[a-z]{2,4}_[\w-]+/g, "/:id");
 
-type ProbeResult = { headers: Headers } & ({ data: Record<string, unknown> } | { bytes: ArrayBuffer });
+type ProbeResult = (address: string) => Response;
 
 interface Probe {
   key: string;
@@ -290,6 +290,56 @@ interface PreparedRead {
   address: string;
   probeKey?: string;
   get: (signal: AbortSignal) => Promise<Response>;
+}
+
+/** OpenCode starts each MCP client by sending initialize. Limit that work per VM, never the live sockets. */
+class McpStarts {
+  private active = 0;
+  private readonly waiting = new Set<() => void>();
+
+  private advance() {
+    const next = this.waiting.values().next().value;
+    if (!next) this.active--;
+    else {
+      this.waiting.delete(next);
+      next();
+    }
+  }
+
+  schedule(open: () => Promise<WebSocket>) {
+    let cancelled = false;
+    let release: (() => void) | undefined;
+    const connect = async () => {
+      if (cancelled) return null;
+      if (this.active >= 64) {
+        const slot = Promise.withResolvers<void>();
+        this.waiting.add(slot.resolve);
+        release = () => {
+          if (this.waiting.delete(slot.resolve)) slot.reject(new Error("MCP client disconnected"));
+        };
+        await slot.promise;
+        if (cancelled) {
+          this.advance();
+          return null;
+        }
+      } else this.active++;
+      // A stalled client must not consume a slot forever. The socket itself still has its normal lifetime.
+      const timer = setTimeout(finish, 15_000);
+      release = () => {
+        clearTimeout(timer);
+        this.advance();
+      };
+      const socket = await open();
+      socket.addEventListener("message", finish, { once: true });
+      return socket;
+    };
+    const finish = () => {
+      cancelled = true;
+      release?.();
+      release = undefined;
+    };
+    return { connect, finish };
+  }
 }
 
 interface Relay {
@@ -340,6 +390,7 @@ export class OpenCodeGateway {
   // These keys never leave this gateway. Keep only a keyed digest, even for a reused peer.
   private readonly readSecret = typeof Bun === "undefined" ? null : crypto.getRandomValues(new Uint8Array(32));
   private readonly reads = new Map<string, PreparedRead>();
+  private readonly mcpStarts = new WeakMap<OpenCodeServer, McpStarts>();
   private readonly probes = new WeakMap<OpenCodeServer, Probe>();
 
   constructor(
@@ -491,8 +542,11 @@ export class OpenCodeGateway {
   /** Cache only verified fingerprints. A connection can carry different credentials and projects. */
   private identify(projectId: string | null, credential: string, digest?: string) {
     // Root passwords already use Store's fingerprint index, including its ordering for duplicate passwords.
-    if (projectId === null && !credential.startsWith("vmb1.")) return authenticate(this.store, null, credential);
     const key = digest ?? this.store.encryption.fingerprint(credential);
+    if (projectId === null && !credential.startsWith("vmb1.")) {
+      const id = this.store.openCodeProjectByFingerprint(key);
+      return id ? { projectId: id, worktree: null, expires: Infinity } : null;
+    }
     const cached = this.credentials.get(key);
     if (cached && cached.grant === this.store.openCodeGrant(cached.identity.projectId) && cached.identity.expires > Date.now()) {
       if (projectId === null || projectId === cached.identity.projectId) return cached.identity;
@@ -518,12 +572,14 @@ export class OpenCodeGateway {
     if (request.method !== "GET" || !request.headers.has("authorization") || request.url.includes("?") || request.url.length > 2048) return;
     // Only retain headers needed by ordinary clients. Never cache cookies or extension headers.
     const fields = this.readSecret ? request.headers.toJSON() : Object.fromEntries(request.headers);
-    const names = Object.keys(fields);
-    if (!fields.authorization || (this.readSecret && names.length !== request.headers.count)) return;
-    for (const name of names) {
+    if (!fields.authorization) return;
+    let count = 0;
+    for (const name in fields) {
       if (!readHeaders.has(name) || fields[name]!.length > 2048) return;
+      count++;
     }
-    const input = JSON.stringify([request.url, fields]);
+    if (this.readSecret && count !== request.headers.count) return;
+    const input = request.url + "\n" + JSON.stringify(fields);
     return this.readSecret ? new Bun.CryptoHasher("sha256", this.readSecret).update(input).digest("hex") : this.store.encryption.fingerprint(input);
   }
 
@@ -824,7 +880,15 @@ export class OpenCodeGateway {
           if (error instanceof OpenCodeUnreachable && !handshake && !ticketedRequest) this.fleet.forgetOpenCode(vmId, server);
           throw error;
         });
-      return this.socket(request, relay, project.id, vmId, open, seen, sessionExpires);
+      let starts: McpStarts | undefined;
+      if (pathname === "/api/experimental/client-mcp") {
+        starts = this.mcpStarts.get(server);
+        if (!starts) {
+          starts = new McpStarts();
+          this.mcpStarts.set(server, starts);
+        }
+      }
+      return this.socket(request, relay, project.id, vmId, open, seen, sessionExpires, starts);
     }
     if (folder && request.method === "POST" && (pathname === "/api/session" || pathname === "/api/experimental/session/import")) {
       const body = await request
@@ -1245,10 +1309,7 @@ export class OpenCodeGateway {
       const shared = signal.aborted ? undefined : await Promise.race([readers.promise, stopped.promise]);
       signal.removeEventListener("abort", stop);
       if (signal.aborted || read.expires <= Date.now()) return unauthorized(request);
-      if (shared) {
-        if ("bytes" in shared) return new Response(shared.bytes, { headers: shared.headers });
-        return Response.json({ ...shared.data, urls: [address] }, { headers: shared.headers });
-      }
+      if (shared) return shared(address);
     }
     // A cancelled probe or a non-success reply belongs only to the caller that made it.
     return this.forward(request, project.id, server, pathname, seen, read);
@@ -1315,28 +1376,45 @@ export class OpenCodeGateway {
     if (address && upstream.ok) {
       const data = (await upstream.json()) as Record<string, unknown>;
       if (signal.aborted) return unauthorized(request);
-      probe?.readers?.resolve({ data, headers: answer });
-      return Response.json({ ...data, urls: [address] }, { headers: answer });
+      const info = { ...data, urls: [address] };
+      if (!probe?.readers) return Response.json(info, { headers: answer });
+      // Encode once for a burst on one project. Another project on this VM must get its own public URL.
+      const body = JSON.stringify(info);
+      if (!answer.has("content-type")) answer.set("content-type", "application/json");
+      probe.readers.resolve((url) => new Response(url === address ? body : JSON.stringify({ ...info, urls: [url] }), { headers: answer }));
+      return new Response(body, { headers: answer });
     }
     // Location is a small JSON document. Keep its bytes intact, including any fields added by OpenCode.
     if (probe?.readers && upstream.status === 200 && answer.get("content-type")?.startsWith("application/json")) {
       const bytes = await upstream.arrayBuffer();
       if (signal.aborted) return unauthorized(request);
-      probe.readers.resolve({ bytes, headers: answer });
-      return new Response(bytes, { headers: answer });
+      const reply = () => new Response(bytes, { headers: answer });
+      probe.readers.resolve(reply);
+      return reply();
     }
     if (passthrough) return upstream;
     return new Response(upstream.body, { status: upstream.status, statusText: upstream.statusText, headers: answer });
   }
 
-  private socket(request: Request, relay: WatchUpgrade, projectId: string, vmId: string, open: () => Promise<WebSocket>, seen: Seen, expires: number) {
+  private socket(
+    request: Request,
+    relay: WatchUpgrade,
+    projectId: string,
+    vmId: string,
+    open: () => Promise<WebSocket>,
+    seen: Seen,
+    expires: number,
+    starts?: McpStarts,
+  ) {
+    const mcp = starts?.schedule(open);
     const relays = this.connectionsFor(projectId).relays;
     const remove = () => {
       cancelExpiry?.();
+      mcp?.finish();
       this.relays.delete(stream);
       relays.delete(stream);
     };
-    const stream = { vmId, ...previewRelay(open, remove, () => this.touch(vmId)) };
+    const stream = { vmId, ...previewRelay(mcp?.connect ?? open, remove, () => this.touch(vmId)) };
     const cancelExpiry = closeAtExpiry(expires, () => stream.end(1001, "Session expired"));
     relays.add(stream);
     this.relays.add(stream);

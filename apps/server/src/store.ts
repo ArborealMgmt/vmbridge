@@ -352,7 +352,7 @@ export class Store extends EventEmitter<{ openCodeRevoked: [projectId: string] }
   }
 
   /** Root requests have no project ID. Index only keyed fingerprints of configured passwords, never client input. */
-  openCodeProject(password: string) {
+  openCodeProjectByFingerprint(digest: string) {
     if (!this.openCodeOwners) {
       const byPassword = new Map<string, string>();
       const byProject = new Map<string, string>();
@@ -373,7 +373,7 @@ export class Store extends EventEmitter<{ openCodeRevoked: [projectId: string] }
       }
       this.openCodeOwners = { byPassword, byProject };
     }
-    return this.openCodeOwners.byPassword.get(this.encryption.fingerprint(password)) ?? null;
+    return this.openCodeOwners.byPassword.get(digest) ?? null;
   }
 
   /** After authentication, a wake or ticket exchange can check for rotation without decrypting the password again. */

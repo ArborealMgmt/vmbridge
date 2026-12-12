@@ -9,6 +9,7 @@ import { Store } from "../src/store.ts";
 import { Traffic } from "../src/traffic.ts";
 import { OpenCodeServer } from "../src/vm/opencode.ts";
 import { openCodeCliVersion } from "../src/vm/runtime.ts";
+import type { Viewer } from "../src/watch/watch.ts";
 import { testEncryption } from "./key.ts";
 
 const projectPassword = "project-pass-1";
@@ -365,7 +366,7 @@ describe("OpenCode gateway", () => {
 
   test("a keep-alive peer reuses a grant across paths but cannot lend it to another request", async () => {
     const { gateway, store } = setup();
-    const lookup = spyOn(store, "openCodeProject");
+    const lookup = spyOn(store, "openCodeProjectByFingerprint");
     const listener = { requestIP: () => ({ address: "127.0.0.1", port: 31241 }) };
     const read = async (path: string, password?: string) => {
       const request = new Request("http://bridge.test" + path, { headers: password ? { authorization: basic(password) } : {} });
@@ -1111,16 +1112,18 @@ describe("OpenCode gateway", () => {
 
   test("an indexed root password follows rotation, duplicate ownership and deletion", () => {
     const { store } = setup();
-    expect(store.openCodeProject(projectPassword)).toBe("p1");
+    const original = store.encryption.fingerprint(projectPassword);
+    const rotated = store.encryption.fingerprint("new");
+    expect(store.openCodeProjectByFingerprint(original)).toBe("p1");
     store.setOpenCodePassword("p1", "new");
-    expect(store.openCodeProject(projectPassword)).toBeNull();
-    expect(store.openCodeProject("new")).toBe("p1");
+    expect(store.openCodeProjectByFingerprint(original)).toBeNull();
+    expect(store.openCodeProjectByFingerprint(rotated)).toBe("p1");
     store.setOpenCodePassword("p2", "new");
-    expect(store.openCodeProject("new")).toBe("p1");
+    expect(store.openCodeProjectByFingerprint(rotated)).toBe("p1");
     store.deleteProject("p1");
-    expect(store.openCodeProject("new")).toBe("p2");
+    expect(store.openCodeProjectByFingerprint(rotated)).toBe("p2");
     store.setOpenCodePassword("p2", null);
-    expect(store.openCodeProject("new")).toBeNull();
+    expect(store.openCodeProjectByFingerprint(rotated)).toBeNull();
   });
 
   test("a ticket cannot outlive its project password", async () => {
@@ -1132,6 +1135,47 @@ describe("OpenCode gateway", () => {
     const read = await send(gateway, "/api/experimental/machine/file/read?ticket=file-ticket");
     expect(read.status).toBe(401);
     expect(asked).toHaveLength(1);
+  });
+
+  test("an MCP burst bounds unfinished handshakes, admits the next on initialize and drops disconnected waiters", async () => {
+    const { gateway, store, fleet } = setup();
+    store.setCheckout("p1", "vm1", "/workspace/app");
+    const sockets: EventTarget[] = [];
+    const opened: (string | null)[] = [];
+    const upstream = new OpenCodeServer("vm1", preview(1234), vmPassword, async (url) => {
+      opened.push(url.searchParams.get("name"));
+      const socket = new EventTarget();
+      sockets.push(socket);
+      return Object.assign(socket, { close() {}, send() {} }) as unknown as WebSocket;
+    });
+    fleet.readyOpenCode = () => upstream;
+    const viewers: Viewer[] = [];
+    const connect = async (path: string) => {
+      const headers = { authorization: basic(projectPassword), upgrade: "websocket" };
+      await gateway.fetch(new Request("http://bridge.test" + path, { headers }), (_, viewer) => {
+        viewers.push(viewer);
+        viewer.opened({ send() {}, close() {} });
+        return undefined;
+      });
+    };
+    const path = "/api/experimental/client-mcp";
+    try {
+      for (let i = 0; i < 67; i++) await connect(path + "?name=test" + i);
+      expect(sockets).toHaveLength(64);
+      await connect("/api/socket");
+      expect(sockets).toHaveLength(65);
+      viewers[64]!.closed();
+      sockets[0]!.dispatchEvent(new MessageEvent("message", { data: "initialize" }));
+      sockets[0]!.dispatchEvent(new MessageEvent("message", { data: "tools/list" }));
+      await Bun.sleep(0);
+      expect(sockets).toHaveLength(66);
+      expect(opened.at(-1)).toBe("test65");
+      gateway.disconnect("p1");
+      await Bun.sleep(0);
+      expect(sockets).toHaveLength(66);
+    } finally {
+      gateway.disconnect("p1");
+    }
   });
 
   test("browser upgrades forward only the attachment headers and leave machine authentication to OpenCode", async () => {
