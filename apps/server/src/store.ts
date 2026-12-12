@@ -377,6 +377,8 @@ export class Store {
     this.db.run("UPDATE projects SET opencode_password = ? WHERE id = ?", sealed, projectId);
     this.openCodeGrants.delete(projectId);
     this.openCodeOwners = null;
+    // Prepared reads use project row identity. Rotation can also change who owns a root password.
+    this.projectCache = null;
   }
 
   /** Adds a VM to a project, after its existing ones. */

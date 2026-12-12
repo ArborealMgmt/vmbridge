@@ -401,11 +401,23 @@ export class OpenCodeServer {
     return headers;
   }
 
+  /** Resolve the preview and install its private credentials once for an exact, repeatable GET. */
+  prepareRead(path: string, headers: Headers) {
+    const url = previewTarget(this.preview, path);
+    this.headers(headers);
+    return (signal: AbortSignal) => this.request(url, { headers, signal });
+  }
+
   /** `path` carries its query. */
   async fetch(path: string, init: RequestInit & { headers: Headers }, authenticate = true): Promise<Response> {
+    this.headers(init.headers, authenticate);
+    return this.request(previewTarget(this.preview, path), init);
+  }
+
+  private async request(url: URL, init: RequestInit) {
     try {
       // A redirect could carry the password to another origin.
-      return await fetch(previewTarget(this.preview, path), { ...init, headers: this.headers(init.headers, authenticate), redirect: "error" });
+      return await fetch(url, { ...init, redirect: "error" });
     } catch {
       // Fetch errors can include the preview URL, which may hold credentials.
       throw new OpenCodeUnreachable(`OpenCode on VM ${this.vmId} did not answer.`);

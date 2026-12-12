@@ -183,6 +183,11 @@ export async function start(options: StartOptions = {}) {
       },
       fetch(request, server) {
         if (stopping) return new Response("VM Bridge is stopping", { status: 503, headers: { "retry-after": "1" } });
+        const repeated = opencode.repeat(request);
+        if (repeated) {
+          server.timeout(request, 100);
+          return repeated;
+        }
         const url = new URL(request.url);
         const { pathname: path, search } = url;
         // A body without a length (chunked) could otherwise grow to the upload limit. OpenCode's go to the VM as they

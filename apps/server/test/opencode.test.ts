@@ -113,8 +113,9 @@ function setup({ awake = true, wakeMs = 0, wakeWaitMs = 1_000, port = vm.port, s
     if (branch !== "fix/login") return null;
     return { number: 7, url: `https://github.com/${repository}/pull/7`, state: "open" as const, checks: "failing" as const, review: "approved" as const };
   };
-  const gateway = new OpenCodeGateway(store, fleet, new Traffic(db), pullRequest, domain, wakeWaitMs);
-  return { gateway, calls, store, pullRequests, fleet };
+  const traffic = new Traffic(db);
+  const gateway = new OpenCodeGateway(store, fleet, traffic, pullRequest, domain, wakeWaitMs);
+  return { gateway, calls, store, pullRequests, fleet, traffic };
 }
 
 const basic = (password: string) => `Basic ${btoa(`opencode:${password}`)}`;
@@ -293,6 +294,38 @@ describe("OpenCode gateway", () => {
     expect(await check("/api/info", token)).toBe(401);
     expect(await check("/opencode/p1/api/info", projectPassword)).toBe(401);
     expect(asked).toHaveLength(3);
+  });
+
+  test("a prepared GET reuses only its route and headers, never its response or another credential", async () => {
+    const { gateway, store, fleet, traffic } = setup();
+    store.setCheckout("p1", "vm1", "/workspace/first");
+    const running = await fleet.opencode("vm1");
+    fleet.readyOpenCode = () => running;
+    const read = async (secret = projectPassword, extra: Record<string, string> = {}) => {
+      const request = new Request("http://bridge.test/api/location", { headers: { authorization: basic(secret), ...extra } });
+      const response = await (gateway.repeat(request) ?? gateway.fetch(request, noUpgrade));
+      await response?.text();
+      return response?.status;
+    };
+    expect(await read()).toBe(200);
+    expect(await read()).toBe(200);
+    expect(asked).toHaveLength(2);
+    expect(traffic.recent).toHaveLength(1);
+    upstreamStatus = 404;
+    expect(await read()).toBe(404);
+    expect(traffic.recent.at(-1)?.status).toBe("error");
+    upstreamStatus = 200;
+    expect(await read("wrong")).toBe(401);
+    expect(await read(projectPassword, { origin: "https://elsewhere.test" })).toBe(403);
+    expect(asked).toHaveLength(3);
+    expect(await read(projectPassword, { accept: "application/json" })).toBe(200);
+    expect(asked.at(-1)?.headers.get("accept")).toBe("application/json");
+    store.setCheckout("p1", "vm1", "/workspace/second");
+    expect(await read()).toBe(200);
+    expect(new URL(asked.at(-1)!.path, "http://vm").searchParams.get("location[directory]")).toBe("/workspace/second");
+    store.setOpenCodePassword("p1", "new");
+    expect(await read()).toBe(401);
+    expect(asked).toHaveLength(5);
   });
 
   test("a ready checkout skips project placement and coalesces activity writes across requests", async () => {

@@ -31,7 +31,7 @@ const sendable = (code: number) => code === 1000 || (code >= 3000 && code <= 499
  * messages, both ways, with the VM's close codes kept so the client still tells a closed tab from a dropped link.
  * `open` opens the VM's side, or gives null when the VM is not awake, which means its tabs are gone.
  */
-export function previewRelay(open: () => Promise<WebSocket | null>, ended: () => void) {
+export function previewRelay(open: () => Promise<WebSocket | null>, ended: () => void, input?: () => void) {
   let client: ViewerSocket | undefined;
   let vm: WebSocket | undefined;
   /** What the client sent before the VM's stream opened. */
@@ -61,16 +61,22 @@ export function previewRelay(open: () => Promise<WebSocket | null>, ended: () =>
           });
           opened.addEventListener("close", (event: CloseEvent) => end(sendable(event.code) ? event.code : 1011, event.reason));
           opened.addEventListener("error", () => end(1011, "Ended"));
-          for (const data of early.splice(0)) opened.send(data);
+          // Only messages received during the handshake need the bounded queue.
+          viewer.received = (data) => {
+            input?.();
+            opened.send(data);
+          };
+          for (const data of early) opened.send(data);
+          early.length = 0;
         },
         // The reason could name the VM's address.
         () => end(1011, "Unavailable"),
       );
     },
     received: (data) => {
+      input?.();
       const chunk = payload(data);
       if (chunk === null) return;
-      if (vm) return vm.send(chunk);
       earlyBytes += typeof chunk === "string" ? chunk.length : chunk.byteLength;
       if (earlyBytes > earlyLimit) return end(1008, "Too much before the stream opened");
       early.push(chunk);

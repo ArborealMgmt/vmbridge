@@ -115,6 +115,8 @@ export class BridgeObject extends DurableObject<Env> {
     if (!running) return setupPage(this.failure ? [this.failure] : secretProblems(this.env));
     const url = new URL(request.url);
     const { settings, watch, opencode } = running.bridge;
+    const repeated = opencode.repeat(request);
+    if (repeated) return repeated;
     const matched = matchOpenCodeRequest(request, opencode.domain, url);
     if (matched) return (await opencode.fetch(request, running.watchUpgrade, matched)) ?? new Response("Not found", { status: 404 });
     if (settings.get("workerOrigin") !== url.origin) {
