@@ -232,7 +232,15 @@ const probeAuth = `const auth="Basic "+Buffer.from("opencode:"+require("fs").rea
 const probeScript = `${probeAuth}
 const ask=(path)=>fetch("http://127.0.0.1:${opencodePort}"+path,{headers:{authorization:auth},signal:AbortSignal.timeout(10000)});
 const json=(r)=>r.json().catch((e)=>e instanceof SyntaxError?null:undefined);
+const nextTimer=(enabled)=>Math.min(...enabled.map(t=>t.nextDueAt).filter(Number.isFinite));
 (async()=>{
+if(process.argv[2]==="schedule"){
+  const response=await ask("/api/experimental/automation");
+  if(!response.ok)return "unknown";
+  const timers=(await response.json()).data;
+  const next=nextTimer(timers.filter(t=>t.status==="active"));
+  return Number.isFinite(next)?String(next):"none";
+}
 let r;
 try{r=await ask("/api/info")}catch(e){return e?.cause?.code==="ECONNREFUSED"?"down":"unknown"}
 if(r.status===401)return "refused";
@@ -259,7 +267,7 @@ const [timers,jobs,shells]=await Promise.all(["/api/experimental/automation","/a
 const enabled=timers.filter(t=>t.status==="active");
 if(jobs.some(j=>j.status==="running") || shells.some(s=>s.status==="running") ||
    timers.some(t=>t.running) || enabled.some(t=>t.trigger?.type==="event"))return outdated?"deferred":"busy";
-const next=Math.min(...enabled.map(t=>t.nextDueAt).filter(Number.isFinite));
+const next=nextTimer(enabled);
 if(outdated && process.argv[2]!=="activity")return "upgrade";
 return Number.isFinite(next)?"idle "+next:"idle";
 })().catch(()=>"unknown").then((s)=>process.stdout.write(s))`;
@@ -346,6 +354,16 @@ fi`,
     )
   ).trim();
   return state === "deferred";
+}
+
+/** Explicit sleep can interrupt a busy session. Ask just for timers, even when the idle check would stop early. */
+export async function openCodeSchedule(box: Box) {
+  const answer = await box.run(`[ -f ${passwordPath} ] && . ${root}/env && ${probe} schedule || echo unknown`, { timeoutMs: 5_000 });
+  if (!answer.ok) return;
+  const value = answer.stdout.trim();
+  if (value === "none") return null;
+  const at = Number(value);
+  return value !== "" && Number.isFinite(at) ? at : undefined;
 }
 
 async function probeState(box: Box) {

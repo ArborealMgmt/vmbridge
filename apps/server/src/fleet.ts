@@ -17,7 +17,26 @@ import { hasLiveWork, type Shell } from "./gateway/types.ts";
 import type { Skills } from "./skills.ts";
 import { Bases } from "./vm/bases.ts";
 import { newToken } from "./auth/tokens.ts";
-import { findWorktreeProgram, fixWorktreeLinks, listWorktreesProgram, openCodeBusy, OpenCodeServer, opencodePort, devRelayHeaders, devRelayPort, devRelayProgram, readWorktreeState, removeWorktreeProgram, startOpenCode, stopOpenCode, worktreeName, worktreePath, worktreeStateProgram, type WorktreeState } from "./vm/opencode.ts";
+import {
+  findWorktreeProgram,
+  fixWorktreeLinks,
+  listWorktreesProgram,
+  openCodeBusy,
+  openCodeSchedule,
+  OpenCodeServer,
+  opencodePort,
+  devRelayHeaders,
+  devRelayPort,
+  devRelayProgram,
+  readWorktreeState,
+  removeWorktreeProgram,
+  startOpenCode,
+  stopOpenCode,
+  worktreeName,
+  worktreePath,
+  worktreeStateProgram,
+  type WorktreeState,
+} from "./vm/opencode.ts";
 import { syncSkills } from "./vm/skills.ts";
 import { checkoutRoot, cloneProgram, credentialsFingerprint, prepareVm, quote, readCodexAuth, runProgram, resolveT3Version, startT3, t3Port, writeCodexAuth, writeCredentials, type VmCredentials } from "./vm/runtime.ts";
 
@@ -905,6 +924,11 @@ export class Fleet extends EventEmitter<FleetEvents> {
       await backend?.close();
       this.emit("offline", vmId);
       try {
+        // Idle sleep already sampled the schedule. An explicit sleep must proceed even if the probe fails.
+        if (!idle && vm.opencodePassword) {
+          const at = await openCodeSchedule(box).catch(() => undefined);
+          if (at !== undefined) this.store.saveSnapshot(vmId, "opencode_due", at);
+        }
         await this.sleepBox(vmId, driver, box);
         this.emit("changed");
         const durationMs = Math.round(performance.now() - started);

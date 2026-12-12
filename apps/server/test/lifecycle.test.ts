@@ -123,7 +123,7 @@ function setup(skillRoots?: string[]) {
    * What OpenCode's server on the VM says about its agents, or another probe `answer`, and how often VM Bridge stopped
    * it. With `failStop`, stopping it fails.
    */
-  const opencode = { busy: false, answer: undefined as string | undefined, starts: 0, stops: 0, failStop: false };
+  const opencode = { busy: false, schedule: "unknown", answer: undefined as string | undefined, starts: 0, stops: 0, failStop: false };
   /** What each skills sync sent, and the order skill syncs and T3 starts happened in. */
   const synced: { skills: { name: string; files?: unknown[] }[]; instructions: { agent: string; text: string }[] }[] = [];
   const order: string[] = [];
@@ -171,6 +171,7 @@ function setup(skillRoots?: string[]) {
       if (command.includes("auth session issue")) return ok("token");
       if (command.includes("well-known")) return server.running ? ok(JSON.stringify({ orchestrationProtocolVersion: 2 })) : failed;
       if (command.startsWith("rm -f ")) for (const path of command.slice(6).split(" ")) delete files[path];
+      if (command.includes(" schedule ||")) return ok(opencode.schedule);
       if (command.includes("/api/session/active")) return ok(opencode.answer ?? (opencode.busy ? "busy" : "idle"));
       // As skills.mjs does, minus the files.
       if (command.includes("skills.mjs")) {
@@ -1062,6 +1063,39 @@ describe("idle sleep", () => {
       t3.release();
     }
     await until(() => !!fleet.backend(vm.id));
+  });
+
+  test("manual sleep saves a newly scheduled OpenCode timer even during active work", async () => {
+    const { fleet, hub, store, opencode } = idleFleet();
+    const vm = await fleet.create();
+    await fleet.ensure(vm.id);
+    await fleet.opencode(vm.id);
+    const due = Date.now() + 90_000;
+    opencode.busy = true;
+    opencode.schedule = String(due);
+    await hub.saveBeforeSleep(vm.id);
+    await fleet.sleep(vm.id);
+    expect(store.vm(vm.id)?.state).toBe("sleeping");
+    expect(store.snapshot(vm.id, "opencode_due")).toBe(due);
+    await hub.sweep();
+    await until(() => store.snapshot(vm.id, "opencode_due") === null);
+    expect(opencode.starts).toBe(2);
+  });
+
+  test("manual sleep preserves a timer on probe failure and clears it after confirmed cancellation", async () => {
+    const { fleet, store, opencode } = idleFleet();
+    const vm = await fleet.create();
+    await fleet.ensure(vm.id);
+    await fleet.opencode(vm.id);
+    const due = later();
+    store.saveSnapshot(vm.id, "opencode_due", due);
+    opencode.schedule = "unknown";
+    await fleet.sleep(vm.id);
+    expect(store.snapshot(vm.id, "opencode_due")).toBe(due);
+    await fleet.ensure(vm.id);
+    opencode.schedule = "none";
+    await fleet.sleep(vm.id);
+    expect(store.snapshot(vm.id, "opencode_due")).toBeNull();
   });
 
   test("persists the next OpenCode timer before sleep and starts OpenCode on the scheduled wake", async () => {
