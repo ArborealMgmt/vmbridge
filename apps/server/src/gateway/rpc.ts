@@ -9,13 +9,13 @@ import { threadStamp } from "./saved.ts";
 import { SavedThreadSearch, type SavedThread } from "./search.ts";
 import { SavedThreadFind } from "./find.ts";
 import { isHeldCommand } from "./held.ts";
+import type { Terminals } from "./terminals.ts";
 import type { Hub } from "./hub.ts";
 import { iconAssetUrl } from "./icons.ts";
 import { KeptImages } from "./kept-images.ts";
 import { KeybindingError, removeKeybinding, upsertKeybinding, type KeybindingRule, type ResolvedKeybinding } from "./keybindings.ts";
 import { projectForPath, projectRoot, vmForPath } from "./paths.ts";
 import { githubName, githubRepository, type RemoteBranches } from "./repos.ts";
-import type { Terminals } from "./terminals.ts";
 import { str, threadsOf, type Projection, type Row, type Wire } from "./types.ts";
 
 /** One connected T3 client socket. */
