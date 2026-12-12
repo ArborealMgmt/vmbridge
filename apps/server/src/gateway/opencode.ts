@@ -74,6 +74,7 @@ const machineFile = "/api/experimental/machine/file/read";
 const ticketRoute = (path: string) => ticketed.some((pattern) => pattern.test(path)) || path === machineFile;
 const issuesTicket = /^\/api\/(?:pty\/[\w-]+\/connect-token|experimental\/(?:persistent-pty\/[\w-]+\/connect-token|client-mcp\/token|machine\/file\/ticket))$/;
 type Destination = { projectId: string; worktree: Worktree | null };
+type Identity = Destination & { expires: number };
 type Ticket = Destination & { vmId: string; expires: number; grant: symbol };
 /**
  * Where OpenCode's clients trade a pairing code for a password. VM Bridge answers it, at the root too: OpenCode's phone
@@ -148,16 +149,21 @@ function webPath(path: string) {
   return path === "/" || /^\/(?:_assets|assets|icons|fonts|sounds|server)\//.test(path) || /^\/(?:favicon.ico|site.webmanifest|registerSW.js|manifest.webmanifest)$/.test(path);
 }
 
-export function isOpenCodeRequest(request: Request, domain?: string) {
-  const url = new URL(request.url);
+interface OpenCodeRequest {
+  url: URL;
+  explicit: string | null;
+}
+
+export function matchOpenCodeRequest(request: Request, domain?: string, url = new URL(request.url)): OpenCodeRequest | null {
   const path = url.pathname;
-  if (dedicatedHost(url, domain) || path.startsWith(openCodePrefix) || connectPath.test(path)) return true;
-  if (/^Bearer\s/i.test(request.headers.get("authorization") ?? "")) return false;
+  if (dedicatedHost(url, domain) || path.startsWith(openCodePrefix) || connectPath.test(path)) return { url, explicit: givenPassword(request, url) };
+  if (/^Bearer\s/i.test(request.headers.get("authorization") ?? "")) return null;
   if (atRoot(path)) {
-    if (givenPassword(request, url) !== null || (ticketRoute(path) && url.searchParams.has("ticket"))) return true;
-    if (request.method === "OPTIONS" && request.headers.has("access-control-request-method")) return true;
+    const explicit = givenPassword(request, url);
+    if (explicit !== null || (ticketRoute(path) && url.searchParams.has("ticket"))) return { url, explicit };
+    if (request.method === "OPTIONS" && request.headers.has("access-control-request-method")) return { url, explicit };
   }
-  return (atRoot(path) || webPath(path)) && !!sessionCookie(request, url);
+  return (atRoot(path) || webPath(path)) && sessionCookie(request, url) ? { url, explicit: givenPassword(request, url) } : null;
 }
 
 const problem = (status: number, text: string, headers: Record<string, string> = {}) =>
@@ -204,22 +210,21 @@ const eventFrame = (event: object) => `data: ${JSON.stringify({ id: `evt_${rando
 const toastFrame = (directory: string, message: string) =>
   eventFrame({ created: Date.now(), type: "tui.toast.show", location: { directory }, data: { title: "VM Bridge", message, variant: "info", duration: 5_000 } });
 
-/** Separate the handshake. Afterwards complete frames can pass through together, without a UTF-8 round trip. */
-async function* frames(body: ReadableStream<Uint8Array>) {
+/** Decode only server.connected. The same chunk may already contain part of the next UTF-8 character. */
+async function handshake(body: ReadableStream<Uint8Array>) {
+  const reader = body.getReader();
   const decoder = new TextDecoder();
-  let buffer = "";
-  let connected = false;
-  for await (const chunk of body) {
-    if (connected && !buffer && chunk.at(-2) === 10 && chunk.at(-1) === 10) {
-      yield chunk;
-      continue;
+  let text = "";
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) return null;
+    let start = 0;
+    for (let end = value.indexOf(10); end >= 0; end = value.indexOf(10, start)) {
+      text += decoder.decode(value.subarray(start, end + 1), { stream: true });
+      start = end + 1;
+      if (/\r?\n\r?\n$/.test(text)) return { reader, text, rest: value.subarray(start) };
     }
-    buffer = (buffer + decoder.decode(chunk, { stream: true })).replaceAll("\r\n", "\n");
-    for (let end = buffer.indexOf("\n\n"); end >= 0; end = buffer.indexOf("\n\n")) {
-      connected = true;
-      yield buffer.slice(0, end + 2);
-      buffer = buffer.slice(end + 2);
-    }
+    text += decoder.decode(value.subarray(start), { stream: true });
   }
 }
 
@@ -275,6 +280,7 @@ export class OpenCodeGateway {
   private readonly pairings = new Map<string, Destination & { expires: number }>();
   // Browser sockets and media elements can drop the base path and send only the upstream ticket.
   private readonly tickets = new Map<string, Ticket>();
+  private readonly credentials = new Map<string, { identity: Identity; grant: symbol }>();
   private readonly projectEnds = new Map<string, AbortController>();
 
   constructor(
@@ -354,6 +360,23 @@ export class OpenCodeGateway {
     return Response.json({ token }, { headers });
   }
 
+  /** Cache only verified fingerprints. A connection can carry different credentials and projects. */
+  private identify(projectId: string | null, credential: string) {
+    // Root passwords already use Store's fingerprint index, including its ordering for duplicate passwords.
+    if (projectId === null && !credential.startsWith("vmb1.")) return authenticate(this.store, null, credential);
+    const key = this.store.encryption.fingerprint(credential);
+    const cached = this.credentials.get(key);
+    if (cached && cached.grant === this.store.openCodeGrant(cached.identity.projectId) && cached.identity.expires > Date.now()) {
+      if (projectId === null || projectId === cached.identity.projectId) return cached.identity;
+    }
+    const identity = authenticate(this.store, projectId, credential);
+    if (identity) {
+      if (this.credentials.size >= 256) this.credentials.delete(this.credentials.keys().next().value!);
+      this.credentials.set(key, { identity, grant: this.store.openCodeGrant(identity.projectId) });
+    }
+    return identity;
+  }
+
   private touch(vmId: string) {
     const now = Date.now();
     if (now - (this.touched.get(vmId) ?? 0) < touchEveryMs) return;
@@ -362,10 +385,10 @@ export class OpenCodeGateway {
   }
 
   /** `relay` accepts a WebSocket upgrade, such as a terminal's. */
-  async fetch(request: Request, relay: WatchUpgrade): Promise<Response | undefined> {
+  async fetch(request: Request, relay: WatchUpgrade, matched?: OpenCodeRequest): Promise<Response | undefined> {
     const started = performance.now();
     const seen: Seen = {};
-    const response = await this.route(request, relay, seen, started).catch((error: unknown) => {
+    const response = await this.route(request, relay, seen, started, matched).catch((error: unknown) => {
       seen.failure = message(error);
       // These say what to change in VM Bridge. Any other error goes out as a fixed text, as a provider's or the VM's
       // own could name the VM's address.
@@ -443,20 +466,20 @@ export class OpenCodeGateway {
     return `${pathname}?${query}`;
   }
 
-  private async route(request: Request, relay: WatchUpgrade, seen: Seen, started: number): Promise<Response | undefined> {
-    const url = new URL(request.url);
+  private async route(request: Request, relay: WatchUpgrade, seen: Seen, started: number, matched?: OpenCodeRequest): Promise<Response | undefined> {
+    const url = matched?.url ?? new URL(request.url);
     if (request.headers.get("x-forwarded-proto") === "https") url.protocol = "https:";
     const target = this.target(url);
     if (!target) return notFound();
-    const pathname = target.path.split("?")[0]!;
+    const pathname = url.search ? target.path.split("?")[0]! : target.path;
     seen.path = pathname;
     // `..` in any spelling, `%2e%2e` too, or a second `//`, would leave the path VM Bridge checked.
     if (new URL(pathname, "http://vm").pathname !== pathname) return notFound();
     const code = request.method === "GET" ? connectPath.exec(pathname)?.[1] : undefined;
     const devPort = devPortPath.exec(target.path);
     const origin = request.headers.get("origin");
-    const cookie = sessionCookie(request, url);
-    const explicit = givenPassword(request, url);
+    const cookie = request.headers.has("cookie") ? sessionCookie(request, url) : undefined;
+    const explicit = matched ? matched.explicit : givenPassword(request, url);
     const sameOrigin = (!origin || origin === url.origin) && !["cross-site", "same-site"].includes(request.headers.get("sec-fetch-site") ?? "");
     if (!devPort && !allowedOrigin(request, url) && !(origin === "null" && /^\/api\/experimental\/artifacts\/[^/]+\/view\//.test(pathname))) {
       return problem(403, "Origin not allowed");
@@ -468,8 +491,8 @@ export class OpenCodeGateway {
     const upgrade = request.headers.get("upgrade")?.toLowerCase() === "websocket";
     const navigation = request.method === "GET" && webPath(pathname) && request.headers.get("sec-fetch-mode") === "navigate";
     const password = explicit ?? ((sameOrigin || navigation) && !devPort ? cookie : undefined);
-    const identity = password ? authenticate(this.store, target.projectId, password) : null;
-    const ticket = url.searchParams.get("ticket");
+    const identity = password ? this.identify(target.projectId, password) : null;
+    const ticket = url.search ? url.searchParams.get("ticket") : null;
     const read = pathname === machineFile && (request.method === "GET" || request.method === "HEAD");
     const ticketedRequest = !!ticket && url.searchParams.getAll("ticket").length === 1 && ticketRoute(pathname) && (read || upgrade);
     const issued = ticketedRequest ? this.tickets.get(ticket) : undefined;
@@ -558,7 +581,7 @@ export class OpenCodeGateway {
     const events = request.method === "GET" && pathname === "/api/event";
     if (events && known) {
       if (target.worktree) this.noteUse(project.id, target.worktree.name, request, pathname);
-      const vm = this.store.vm(known);
+      const vm = this.store.vmLabel(known);
       const directory = folder ?? project.vms.find((entry) => entry.vmId === known)?.checkoutPath;
       const toast = vm && directory ? toastFrame(directory, `Running on ${vm.name} (${providers[vm.provider].label})`) : null;
       seen.vmId = known;
@@ -566,15 +589,6 @@ export class OpenCodeGateway {
     }
     // Neither wakes a sleeping VM: a ticket comes from a VM that was awake, and an event stream is held while it sleeps.
     const waking = signedIn && !events && !handshake && !ticketedRequest;
-    let ready: Promise<{ vmId: string; server: OpenCodeServer }>;
-    if (waking) {
-      // An existing checkout must not wait behind another VM waking under the project placement lock.
-      ready = known && (target.worktree || primary?.checkoutPath) ? this.wakeVm(known) : this.wake(project.id);
-    } else if (known && this.fleet.machineReady(known)) {
-      const running = await this.fleet.runningOpenCode(known);
-      if (!running) return tryAgain("OpenCode is not running on this VM.");
-      ready = Promise.resolve({ vmId: known, server: running });
-    } else return tryAgain("This project's VM is asleep. Send a request to wake it.");
     const info = waking && request.method === "GET" && pathname === "/api/info";
     let address = "";
     if (info) {
@@ -582,13 +596,24 @@ export class OpenCodeGateway {
       address = url.origin + openCodePrefix + project.id + suffix;
       if (this.domain) address = dedicatedHost(url, this.domain) ? url.origin : "https://" + projectHost(project.id, this.domain);
     }
-    const found = await within(ready, info ? Math.min(infoWaitMs, this.wakeWaitMs) : this.wakeWaitMs);
-    if (!found) return info ? wakingInfo(address) : tryAgain("This project's VM is waking. Try again in a moment.");
-    const { vmId, server } = found;
+    // Only a wake needs a timeout. A prepared checkout with a live preview can go straight to the VM.
+    const placed = known && (target.worktree || primary?.checkoutPath) ? known : null;
+    const existing = waking ? placed : known;
+    let server = existing ? this.fleet.readyOpenCode(existing) : null;
+    if (!server && waking) {
+      const ready = placed ? this.wakeVm(placed) : this.wake(project.id);
+      server = await within(ready, info ? Math.min(infoWaitMs, this.wakeWaitMs) : this.wakeWaitMs);
+      if (!server) return info ? wakingInfo(address) : tryAgain("This project's VM is waking. Try again in a moment.");
+    } else if (!server) {
+      if (!known || !this.fleet.machineReady(known)) return tryAgain("This project's VM is asleep. Send a request to wake it.");
+      server = await this.fleet.runningOpenCode(known);
+      if (!server) return tryAgain("OpenCode is not running on this VM.");
+    }
+    const { vmId } = server;
     seen.vmId = vmId;
     if (target.worktree) this.noteUse(project.id, target.worktree.name, request, pathname);
-    folder ??= this.store.project(project.id)?.vms.find((entry) => entry.vmId === vmId)?.checkoutPath ?? null;
-    const path = folder ? this.atFolder(target.path, folder) : target.path;
+    if (!info) folder ??= this.store.project(project.id)?.vms.find((entry) => entry.vmId === vmId)?.checkoutPath ?? null;
+    const path = folder && !info ? this.atFolder(target.path, folder) : target.path;
     // A prompt that woke the VM makes events the clients' held streams must see, so they reach OpenCode first.
     if (this.held.size) {
       const waiting = [...this.held].filter((stream) => stream.vmId === vmId && !stream.attached()).map((stream) => stream.attach(server));
@@ -626,11 +651,7 @@ export class OpenCodeGateway {
     if (request.method === "POST" && (pathname === "/api/experimental/space/subscribe" || pathname === "/api/experimental/space/unsubscribe")) {
       return this.subscription(request, project.id, vmId, server, path, seen, pathname.endsWith("/subscribe"));
     }
-    const response = await this.forward(request, project.id, vmId, server, path, seen, !ticketedRequest);
-    if (response.ok && info) {
-      const data = (await response.json()) as Record<string, unknown>;
-      return Response.json({ ...data, urls: [address] }, { headers: response.headers });
-    }
+    const response = await this.forward(request, project.id, vmId, server, path, seen, !ticketedRequest, address);
     if (identity && response.ok && request.method === "POST" && issuesTicket.test(pathname)) {
       return this.rememberTicket(response, project.id, target.worktree, vmId, grant, identity.expires);
     }
@@ -717,19 +738,19 @@ export class OpenCodeGateway {
       const slept = this.endSignal(vmId);
       const signal = AbortSignal.any([request.signal, ending.signal]);
       const response = await this.forward(new Request(request.url, { headers: request.headers, signal }), projectId, vmId, server, path, {}).catch(() => null);
-      const events = response?.ok && response.body ? frames(response.body)[Symbol.asyncIterator]() : null;
-      const first = await events?.next().catch(() => null);
-      // Without OpenCode's events, the client reloads from a stream of its own.
-      if (closed) return ending.abort();
-      if (!events || !first || first.done || typeof first.value !== "string") return close();
+      const first = response?.ok && response.body && (await handshake(response.body).catch(() => null));
+      if (closed || !first) {
+        ending.abort();
+        return close();
+      }
       upstream = ending;
       clearTimeout(fallback);
-      const event = JSON.parse(first.value.slice("data:".length)) as { type: string; data?: { stream?: string } };
+      const event = JSON.parse(first.text.slice("data:".length)) as { type: string; data?: { stream?: string } };
       if (event.type !== "server.connected") return close();
       stream.upstreamId = event.data?.stream;
       if (!stream.clientId) {
         stream.clientId = stream.upstreamId ?? crypto.randomUUID();
-        send(first.value);
+        send(first.text);
       } else {
         // The upstream lost its subscriptions during sleep. Let clients resume from their own durable cursors.
         for (const space of stream.spaces) send(eventFrame({ type: "experimental.space.resync", data: { space } }));
@@ -738,14 +759,33 @@ export class OpenCodeGateway {
       if (toast) send(toast);
       toast = null;
       void (async () => {
+        // Keep only the trailing line breaks to know whether a sleep interrupted a frame.
+        let breaks = 2;
+        const relay = (bytes: Uint8Array) => {
+          if (bytes.length === 0) return;
+          let count = 0;
+          for (let i = bytes.length - 1; i >= 0 && count < 2; i--) {
+            if (bytes[i] === 10) count++;
+            else if (bytes[i] !== 13) {
+              breaks = 0;
+              break;
+            }
+          }
+          breaks = Math.min(2, breaks + count);
+          send(bytes);
+        };
         try {
-          for (let next = await events.next(); !next.done && !closed; next = await events.next()) send(next.value);
+          relay(first.rest);
+          while (!closed) {
+            const next = await first.reader.read();
+            if (next.done) break;
+            relay(next.value);
+          }
         } catch {}
         upstream = null;
         stream.upstreamId = undefined;
-        // Past the VM's sleep, the client keeps its stream. Ended any other way, as OpenCode stopping, it may have
-        // missed events, so it reconnects and loads again.
-        if (!slept.aborted) close();
+        // Never splice a new stream or heartbeat onto a truncated event.
+        if (!slept.aborted || breaks < 2) close();
       })();
     };
     const attach = (server: OpenCodeServer) => {
@@ -761,7 +801,7 @@ export class OpenCodeGateway {
     };
     const heartbeat = setInterval(() => {
       if (upstream || attaching) return;
-      if (!this.store.vm(vmId)) return close();
+      if (!this.store.vmLabel(vmId)) return close();
       send(": heartbeat\n\n");
       join();
     }, heartbeatMs);
@@ -926,10 +966,19 @@ export class OpenCodeGateway {
   /** OpenCode needs the VM prepared, not T3, so this never waits for T3 to start. */
   private async wakeVm(vmId: string) {
     await this.fleet.machine(vmId);
-    return { vmId, server: await this.fleet.opencode(vmId) };
+    return this.fleet.opencode(vmId);
   }
 
-  private async forward(request: Request, projectId: string, vmId: string, server: OpenCodeServer, path: string, seen: Seen, authenticateVm = true) {
+  private async forward(
+    request: Request,
+    projectId: string,
+    vmId: string,
+    server: OpenCodeServer,
+    path: string,
+    seen: Seen,
+    authenticateVm = true,
+    address = "",
+  ) {
     const headers = new Headers(request.headers);
     for (const name of droppedRequestHeaders) headers.delete(name);
     headers.set("accept-encoding", "identity");
@@ -973,9 +1022,16 @@ export class OpenCodeGateway {
       seen.failure = "OpenCode on the VM refused VM Bridge's password";
       return problem(502, "VM Bridge could not sign in to OpenCode on this project's VM. Try again.");
     }
-    const answer = new Headers(upstream.headers);
+    // Bun can send the fetch response directly. Workers give fetch responses immutable headers.
+    const passthrough = typeof Bun !== "undefined";
+    const answer = passthrough ? upstream.headers : new Headers(upstream.headers);
     for (const name of droppedResponseHeaders) answer.delete(name);
     if (!answer.has("cache-control")) answer.set("cache-control", "no-store");
+    if (address && upstream.ok) {
+      const data = (await upstream.json()) as Record<string, unknown>;
+      return Response.json({ ...data, urls: [address] }, { headers: answer });
+    }
+    if (passthrough) return upstream;
     return new Response(upstream.body, { status: upstream.status, statusText: upstream.statusText, headers: answer });
   }
 

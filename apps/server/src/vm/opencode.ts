@@ -394,8 +394,8 @@ export class OpenCodeServer {
     return Date.now() >= this.recheckAt || (this.preview.expiresAt !== undefined && this.preview.expiresAt - Date.now() < 60_000);
   }
 
-  private headers(extra?: Headers, authenticate = true) {
-    const headers = new Headers(extra);
+  // Each caller supplies fresh headers. Add the preview and VM credentials to that private copy.
+  private headers(headers = new Headers(), authenticate = true) {
     for (const [name, value] of Object.entries(this.preview.headers ?? {})) headers.set(name, value);
     if (authenticate) headers.set("authorization", this.authorization);
     return headers;

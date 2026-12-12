@@ -186,6 +186,18 @@ export class Store {
       .map((vm) => this.openVm(vm));
   }
 
+  /** Toasts and stream heartbeats need no VM credentials. */
+  vmLabel(id: string) {
+    return this.db.one<Pick<VmRow, "name" | "provider">>("SELECT name, provider FROM vms WHERE id = ?", id);
+  }
+
+  /** A retained server can answer its wake probe without loading the T3 token or parsing machine metadata. */
+  openCodeVm(id: string) {
+    const vm = this.db.one<Pick<VmRow, "provider" | "opencodePassword">>("SELECT provider, opencode_password AS opencodePassword FROM vms WHERE id = ?", id);
+    if (vm?.opencodePassword) vm.opencodePassword = this.encryption.open(vm.opencodePassword, `vm:${id}:opencodePassword`);
+    return vm;
+  }
+
   vm(id: string): VmRow | null {
     const vm = this.db.one<StoredVm>(`SELECT ${vmColumns} FROM vms WHERE id = ?`, id);
     return vm ? this.openVm(vm) : null;

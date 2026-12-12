@@ -24,7 +24,7 @@ import { bridgeJobs } from "./jobs.ts";
 import { fetchGitHubAccount } from "./github.ts";
 import { maxUploadBytes, uploadPrefix } from "./gateway/attachments.ts";
 import { isT3Path, type SocketData } from "./gateway/http.ts";
-import { isOpenCodeRequest } from "./gateway/opencode.ts";
+import { matchOpenCodeRequest } from "./gateway/opencode.ts";
 import { Listeners } from "./bun/listeners.ts";
 import { wantedHosts } from "./bun/network.ts";
 import { Secrets, type Plaintext } from "./settings.ts";
@@ -183,11 +183,12 @@ export async function start(options: StartOptions = {}) {
       },
       fetch(request, server) {
         if (stopping) return new Response("VM Bridge is stopping", { status: 503, headers: { "retry-after": "1" } });
-        const { pathname: path, search } = new URL(request.url);
+        const url = new URL(request.url);
+        const { pathname: path, search } = url;
         // A body without a length (chunked) could otherwise grow to the upload limit. OpenCode's go to the VM as they
         // arrive, and its prompts can carry files.
         const length = request.headers.get("content-length");
-        const opencodeRequest = isOpenCodeRequest(request, opencode.domain);
+        const opencodeRequest = matchOpenCodeRequest(request, opencode.domain, url);
         if (request.body && !path.startsWith(uploadPrefix) && !opencodeRequest && (length === null || !(Number(length) <= 2 * 1024 * 1024))) {
           return new Response("Request body too large", { status: 413 });
         }
@@ -196,7 +197,7 @@ export async function start(options: StartOptions = {}) {
         if (opencodeRequest) {
           // A request can wait for its VM to wake for longer than the 60 seconds above (see OpenCodeGateway).
           server.timeout(request, 100);
-          return opencode.fetch(request, relay);
+          return opencode.fetch(request, relay, opencodeRequest);
         }
         if (path === "/") return new Response(null, { status: 302, headers: { location: "/dashboard" } });
         // Routes match exactly, so /dashboard/ would miss. The browser keeps the fragment (onboarding's #code=) across the redirect.

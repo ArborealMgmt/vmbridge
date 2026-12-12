@@ -7,7 +7,7 @@ import { openBridge, type Bridge } from "../bridge.ts";
 import { keyFromText, keyVariable } from "../encryption.ts";
 import { message } from "../fleet.ts";
 import type { Upgrade } from "../gateway/http.ts";
-import { isOpenCodeRequest } from "../gateway/opencode.ts";
+import { matchOpenCodeRequest } from "../gateway/opencode.ts";
 import { bridgeJobs } from "../jobs.ts";
 import { releaseCheck } from "../release.ts";
 import { isWatchPath, type WatchUpgrade } from "../watch/watch.ts";
@@ -115,7 +115,8 @@ export class BridgeObject extends DurableObject<Env> {
     if (!running) return setupPage(this.failure ? [this.failure] : secretProblems(this.env));
     const url = new URL(request.url);
     const { settings, watch, opencode } = running.bridge;
-    if (isOpenCodeRequest(request, opencode.domain)) return (await opencode.fetch(request, running.watchUpgrade)) ?? new Response("Not found", { status: 404 });
+    const matched = matchOpenCodeRequest(request, opencode.domain, url);
+    if (matched) return (await opencode.fetch(request, running.watchUpgrade, matched)) ?? new Response("Not found", { status: 404 });
     if (settings.get("workerOrigin") !== url.origin) {
       settings.set("workerOrigin", url.origin);
       void watch.refresh();

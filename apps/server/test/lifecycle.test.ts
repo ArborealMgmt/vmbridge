@@ -391,6 +391,23 @@ describe("waking", () => {
     await until(() => t3.sockets.size === 0);
   });
 
+  test("the ready OpenCode connection follows starts, replacement and sleep", async () => {
+    const { fleet } = setup();
+    const vm = await fleet.create();
+    await fleet.ensure(vm.id);
+    const starting = fleet.opencode(vm.id);
+    expect(fleet.readyOpenCode(vm.id)).toBeNull();
+    const first = await starting;
+    expect(fleet.readyOpenCode(vm.id)).toBe(first);
+    fleet.forgetOpenCode(vm.id, first);
+    expect(fleet.readyOpenCode(vm.id)).toBeNull();
+    const next = await fleet.opencode(vm.id);
+    fleet.forgetOpenCode(vm.id, first);
+    expect(fleet.readyOpenCode(vm.id)).toBe(next);
+    await fleet.sleep(vm.id);
+    expect(fleet.readyOpenCode(vm.id)).toBeNull();
+  });
+
   test("looking for a running OpenCode never starts one, runs nothing on the VM, and skips VMs it never ran on", async () => {
     const { fleet, store, calls } = setup();
     const vm = await fleet.create();

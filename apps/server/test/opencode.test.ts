@@ -3,7 +3,7 @@ import { afterAll, beforeEach, describe, expect, test } from "bun:test";
 import { openDatabase } from "../src/bun/sqlite.ts";
 import { openSocket } from "../src/bun/socket.ts";
 import type { Fleet } from "../src/fleet.ts";
-import { isOpenCodeRequest, OpenCodeGateway, promptText } from "../src/gateway/opencode.ts";
+import { matchOpenCodeRequest, OpenCodeGateway, promptText } from "../src/gateway/opencode.ts";
 import { issueSession, projectHost } from "../src/gateway/opencode-auth.ts";
 import { Store } from "../src/store.ts";
 import { Traffic } from "../src/traffic.ts";
@@ -38,6 +38,7 @@ const vm = Bun.serve({
     if (url.pathname === "/api/event") {
       // Two of OpenCode's events, the first split across chunks. With `hold`, the stream stays open after them.
       const chunks = ['data: {"id":"evt_1","type":"server.', 'connected","data":{"stream":"actual-stream"}}\n\n', 'data: {"id":"evt_2","type":"x","data":{}}\n\n'];
+      if (url.searchParams.has("partial")) chunks[2] = 'data: {"id":"evt_2",';
       return new Response(
         new ReadableStream({
           async pull(controller) {
@@ -87,6 +88,7 @@ function setup({ awake = true, wakeMs = 0, wakeWaitMs = 1_000, port = vm.port, s
       up = true;
     },
     opencode: () => (kept ??= start()),
+    readyOpenCode: () => null,
     runningOpenCode: () => kept ?? null,
     // What git on the VM says of the worktree, when the VM is awake.
     worktreeState: async (_vmId: string, _projectId: string, _name: string, base: string | null) =>
@@ -252,7 +254,7 @@ describe("OpenCode gateway", () => {
     expect(response.status).toBe(200);
     expect(calls.place).toEqual(["p1"]);
     expect(asked[0]!.path).toStartWith("/api/session?");
-    expect(isOpenCodeRequest(new Request("http://bridge.test/api/session"))).toBe(false);
+    expect(matchOpenCodeRequest(new Request("http://bridge.test/api/session"))).toBeNull();
   });
 
   test("root credentials and dedicated hosts follow password rotation, deletion and project creation", async () => {
@@ -276,6 +278,21 @@ describe("OpenCode gateway", () => {
     store.setOpenCodePassword("new", "created");
     expect(await check("created", "new")).toBe(200);
     expect(await check("created")).toBe(200);
+  });
+
+  test("cached credentials still check the requested project and password rotation", async () => {
+    const { gateway, store } = setup();
+    const token = issueSession(projectPassword, "p1", null);
+    const check = async (path: string, secret: string) => (await send(gateway, path, { headers: { authorization: basic(secret) } })).status;
+    for (const secret of [projectPassword, token]) {
+      expect(await check("/opencode/p1/api/info", secret)).toBe(200);
+      expect(await check("/opencode/p2/api/info", secret)).toBe(401);
+    }
+    expect(await check("/api/info", token)).toBe(200);
+    store.setOpenCodePassword("p1", "new-password");
+    expect(await check("/api/info", token)).toBe(401);
+    expect(await check("/opencode/p1/api/info", projectPassword)).toBe(401);
+    expect(asked).toHaveLength(3);
   });
 
   test("a ready checkout skips project placement and coalesces activity writes across requests", async () => {
@@ -315,7 +332,7 @@ describe("OpenCode gateway", () => {
 
   test("at the root, as OpenCode's phone app asks, the code names the project and its password then routes requests", async () => {
     const { gateway } = setup();
-    expect(isOpenCodeRequest(new Request("http://bridge.test/auth/connect/abc"))).toBe(true);
+    expect(matchOpenCodeRequest(new Request("http://bridge.test/auth/connect/abc"))).not.toBeNull();
     const { code } = gateway.pairingCode("p1");
     const { token } = (await (await send(gateway, `/auth/connect/${code}`)).json()) as { token: string };
     expect(token).not.toBe(projectPassword);
@@ -525,6 +542,23 @@ describe("OpenCode gateway", () => {
     expect(await readFor(50)).toBe(true);
   });
 
+  test("relays bytes after the handshake without waiting for an event boundary", async () => {
+    const { gateway, fleet } = setup();
+    const response = await send(gateway, "/opencode/p1/api/event?partial&hold", { headers: { authorization: basic(projectPassword) } });
+    const reader = response.body!.getReader();
+    const decoder = new TextDecoder();
+    try {
+      expect(decoder.decode((await reader.read()).value)).toContain("server.connected");
+      const next = await Promise.race([reader.read(), Bun.sleep(500).then(() => null)]);
+      expect(decoder.decode(next?.value)).toBe('data: {"id":"evt_2",');
+      // A new handshake cannot follow a truncated JSON object on the same client stream.
+      fleet.emit("offline", "vm1");
+      expect((await reader.read()).done).toBe(true);
+    } finally {
+      await reader.cancel();
+    }
+  });
+
   test("an event stream whose OpenCode stops while the VM is awake ends, so the client loads again", async () => {
     const { gateway } = setup();
     const response = await send(gateway, "/opencode/p1/api/event", { headers: { authorization: basic(projectPassword) } });
@@ -608,7 +642,7 @@ describe("OpenCode gateway", () => {
     const cookie = setCookie.split(";")[0]!;
     expect((await send(gateway, link)).status).toBe(401);
     for (const path of ["/", "/_assets/app.js", "/assets/Inter.ttf", "/api/info"]) {
-      expect(isOpenCodeRequest(new Request("http://bridge.test" + path, { headers: { cookie } }))).toBe(true);
+      expect(matchOpenCodeRequest(new Request("http://bridge.test" + path, { headers: { cookie } }))).not.toBeNull();
       expect((await send(gateway, path, { headers: { cookie } })).status).toBe(200);
     }
     expect(asked.every(({ headers }) => !headers.has("cookie"))).toBe(true);
@@ -628,12 +662,12 @@ describe("OpenCode gateway", () => {
     const r = await sendToHost(projectPassword);
     expect(await r?.json()).toMatchObject({ urls: [origin] });
     expect(asked[0]!.headers.has("origin")).toBe(false);
-    expect(isOpenCodeRequest(new Request(origin + "/sw.js"), domain)).toBe(true);
+    expect(matchOpenCodeRequest(new Request(origin + "/sw.js"), domain)).not.toBeNull();
     const options = new Request("http://bridge.test/api/info", {
       method: "OPTIONS",
       headers: { origin: "https://app.opencode.ai", "access-control-request-method": "GET" },
     });
-    expect(isOpenCodeRequest(options)).toBe(true);
+    expect(matchOpenCodeRequest(options)).not.toBeNull();
     expect((await gateway.fetch(options, noUpgrade))?.status).toBe(204);
   });
 
