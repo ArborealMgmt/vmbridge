@@ -84,6 +84,22 @@ describe("the merged shell", () => {
     hub.close();
   });
 
+  test("a thread-only read resolves its owner once, while a mixed request still checks both owners", async () => {
+    const { hub, store } = setup();
+    const owner = store.threadVm.bind(store);
+    const lookedUp: string[] = [];
+    store.threadVm = (id) => {
+      lookedUp.push(id);
+      return owner(id);
+    };
+    const read = "orchestration.getThreadProjection";
+    const payload = { threadId: "t1" };
+    expect(await hub.prepare(read, payload, false)).toEqual({ vmId: "vm1", payload });
+    expect(lookedUp).toEqual(["t1"]);
+    await expect(hub.prepare(read, { ...payload, sourceThreadId: "t3" }, false)).rejects.toThrow("mixes projects");
+    hub.close();
+  });
+
   test("a repeated read reuses it, and a VM's report, a moved checkout, a VM's environment and a removed VM each show at once", async () => {
     const { store, settings, hub, connect, report, titles } = setup();
     await connect("env-a");

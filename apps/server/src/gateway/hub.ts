@@ -1353,8 +1353,14 @@ export class Hub extends EventEmitter<HubEvents> {
    * saved before the request is forwarded, so a retried command reaches the same VM.
    */
   async prepare(tag: string, payload: Wire, allocate: boolean, progress?: (detail: string) => void) {
-    const fingerprint = sha256(JSON.stringify({ tag, payload }));
+    // A read naming only a thread has no paths to translate or other targets to reconcile.
+    // An unseen thread still needs routeSoon to wait for its first shell update.
+    if (!allocate && tag !== "orchestration.launchThread" && typeof payload.threadId === "string" && Object.keys(payload).length === 1) {
+      const vmId = this.store.threadVm(payload.threadId);
+      if (vmId) return { vmId, payload };
+    }
     const commandId = str(payload.commandId);
+    const fingerprint = commandId ? sha256(JSON.stringify({ tag, payload })) : "";
     const previous = commandId ? this.store.command(commandId) : null;
     if (previous && previous.fingerprint !== fingerprint) throw new Error("This commandId was already used for another request.");
     if (tag === "threads.moveWorkspace") this.checkMove(payload);
