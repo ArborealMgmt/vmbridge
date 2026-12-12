@@ -55,7 +55,7 @@ export class Terminals {
     "terminal.clear": (call) => this.input(call),
     subscribeTerminalMetadata: (call) => this.metadata(call),
   };
-  /** The VM a thread no VM has reported yet (a draft) has its terminals on, from the path they were opened at. */
+  /** Draft terminals keep their original host even when the thread is later placed elsewhere. */
   private readonly drafts = new Map<string, string>();
   private readonly vms = new Map<string, VmTerminals>();
   private readonly watchers = new Set<(event: Wire) => void>();
@@ -63,28 +63,50 @@ export class Terminals {
 
   constructor(private readonly hub: Hub) {
     hub.on("awake", (vmId) => this.watch(vmId));
-    hub.on("offline", (vmId) => this.unwatch(vmId));
+    hub.on("offline", (vmId) => {
+      this.unwatch(vmId);
+      const vm = hub.store.vm(vmId);
+      if (!vm || vm.state === "gone") {
+        for (const [id, owner] of this.drafts) if (owner === vmId) this.drafts.delete(id);
+      }
+    });
     for (const vmId of hub.fleet.connected()) this.watch(vmId);
   }
 
   /** The VM a terminal is on: its thread's, or for a draft, the one its path points to. Throws when there is none. */
   private vmFor(payload: Wire): string {
-    const threadId = String(payload.threadId);
-    const owner = this.owner(threadId);
+    if (payload.terminalId === undefined) {
+      // A close without an ID means every terminal in the thread.
+      const hosts = new Set<string>();
+      const owner = this.hub.store.threadVm(String(payload.threadId));
+      if (owner) hosts.add(owner);
+      for (const [id, vm] of this.drafts) if (id.startsWith(`${payload.threadId}\u0000`)) hosts.add(vm);
+      if (hosts.size > 1) throw new Error("This thread has terminals on multiple VMs. Close them individually.");
+      if (hosts.size === 1) return [...hosts][0]!;
+    }
+    const owner = this.owner(payload);
     if (owner) return owner;
     const vmId = this.hub.route({ cwd: payload.cwd, worktreePath: payload.worktreePath });
-    this.drafts.set(threadId, vmId);
+    this.drafts.set(key(payload), vmId);
     return vmId;
   }
 
-  private owner(threadId: string) {
-    return this.hub.store.threadVm(threadId) ?? this.drafts.get(threadId) ?? null;
+  private owner(terminal: Wire) {
+    return this.drafts.get(key(terminal)) ?? this.hub.store.threadVm(String(terminal.threadId));
+  }
+
+  private forget(terminal: Wire, vmId: string) {
+    if (terminal.terminalId !== undefined) {
+      if (this.drafts.get(key(terminal)) === vmId) this.drafts.delete(key(terminal));
+      return;
+    }
+    for (const [id, owner] of this.drafts) if (owner === vmId && id.startsWith(`${terminal.threadId}\u0000`)) this.drafts.delete(id);
   }
 
   /** A launch request with client paths made the VM's, including those in the project script variables. */
   private launch(payload: Wire, vmId: string): Wire {
-    const input = this.hub.into(payload, vmId);
-    const env = input.env as Record<string, unknown> | undefined;
+    const { env, ...options } = payload;
+    const input = this.hub.into(options, vmId);
     if (!env) return input;
     const paths = Object.entries(env).map(([name, value]) =>
       pathVariables.has(name) && typeof value === "string" ? [name, this.hub.into({ path: value }, vmId).path] : [name, value],
@@ -155,6 +177,9 @@ export class Terminals {
         client.cancels.delete(id);
         // A void answer holds no paths; most are keystrokes.
         const result = frame.exit as Wire | undefined;
+        if ((call.tag === "terminal.close" && result?._tag === "Success") || (call.tag === "terminal.open" && result?._tag === "Failure")) {
+          this.forget(payload, vmId);
+        }
         const answer = result?._tag === "Success" && result.value === null ? frame : (this.hub.out(frame, vmId) as Frame);
         client.send({ ...answer, requestId: call.id });
       });
@@ -189,6 +214,12 @@ export class Terminals {
     const id = String(call.id);
     const vmId = this.vmFor(payload);
     const attaching = call.tag === "terminal.attach";
+    const firstAttach = attaching && payload.resume !== true;
+    let release = firstAttach ? this.hub.fleet.lease(vmId) : undefined;
+    const initialized = () => {
+      release?.();
+      release = undefined;
+    };
     let closed = false;
     let upstream: { backend: Backend; stop: () => void } | undefined;
     // Where the client's copy is, from what this stream passed on. T3 sends what came after while its session lives.
@@ -225,6 +256,7 @@ export class Terminals {
 
     const end = () => {
       closed = true;
+      initialized();
       this.hub.off("awake", onAwake);
       this.hub.off("offline", onOffline);
       client.cancels.delete(id);
@@ -232,11 +264,14 @@ export class Terminals {
 
     const attach = () => {
       const backend = this.hub.fleet.backend(vmId);
-      if (closed || !backend || upstream?.backend === backend || !client.open()) return;
+      if (closed || (backend && upstream?.backend === backend)) return;
+      if (!client.open()) return cancel();
+      if (!backend) return initialized();
       upstream?.stop();
       try {
         const stop = backend.request(call.tag, request(), (frame) => {
           if (closed) return;
+          if (frame._tag === "Chunk" || frame._tag === "Exit") initialized();
           if (frame._tag === "Chunk") {
             const events = (frame.values ?? []) as Wire[];
             for (const event of events) track(event);
@@ -257,6 +292,7 @@ export class Terminals {
         });
         upstream = { backend, stop };
       } catch {
+        initialized();
         // It disconnected meanwhile. Its next connection attaches.
       }
     };
@@ -281,7 +317,7 @@ export class Terminals {
     onOffline(vmId);
     if (closed) return;
     // Re-attaching and observing wait for the VM. A first attach means someone opened the terminal, so it wakes the VM.
-    if (!attaching || payload.resume === true) return;
+    if (!firstAttach) return;
     try {
       await this.hub.fleet.ensure(vmId);
     } catch (error) {
@@ -344,7 +380,7 @@ export class Terminals {
 
   /** One metadata event from a VM. A VM's terminals count only for its own threads; others are dropped. */
   private receive(vmId: string, vm: VmTerminals, event: Wire) {
-    const owned = (terminal: Wire) => this.owner(String(terminal.threadId)) === vmId;
+    const owned = (terminal: Wire) => this.owner(terminal) === vmId;
     if (event.type === "snapshot") {
       vm.managerId = str(event.managerId) ?? "";
       const listed = ((event.terminals ?? []) as Wire[]).filter(owned).map((terminal) => this.hub.out(terminal, vmId) as Wire);
@@ -355,6 +391,7 @@ export class Terminals {
       vm.terminals.set(key(terminal), terminal);
       this.broadcast({ type: "upsert", terminal });
     } else if (event.type === "remove" && vm.terminals.delete(key(event))) {
+      this.forget(event, vmId);
       this.broadcast({ type: "remove", threadId: event.threadId, terminalId: event.terminalId });
     }
     this.hold(vmId, vm);

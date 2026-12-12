@@ -144,7 +144,7 @@ describe("terminal RPC", () => {
         terminalId: "term-1",
         cwd: "/projects/p1/app/src",
         worktreePath: "/vms/vm2/workspace/wt",
-        env: { T3CODE_PROJECT_ROOT: "/projects/p1/app", T3CODE_WORKTREE_PATH: "/vms/vm2/workspace/wt", NOTE: "/projects/p1/app" },
+        env: { T3CODE_PROJECT_ROOT: "/projects/p1/app", T3CODE_WORKTREE_PATH: "/vms/vm2/workspace/wt", NOTE: "/projects/p1/app", cwd: "/projects/p1/app/src" },
         cols: 80,
         rows: 24,
       }),
@@ -156,7 +156,7 @@ describe("terminal RPC", () => {
       cwd: "/workspace/app-2/src",
       worktreePath: "/workspace/wt",
       // Only the variables T3 clients set to paths; the user's own are theirs.
-      env: { T3CODE_PROJECT_ROOT: "/workspace/app-2", T3CODE_WORKTREE_PATH: "/workspace/wt", NOTE: "/projects/p1/app" },
+      env: { T3CODE_PROJECT_ROOT: "/workspace/app-2", T3CODE_WORKTREE_PATH: "/workspace/wt", NOTE: "/projects/p1/app", cwd: "/projects/p1/app/src" },
       cols: 80,
       rows: 24,
     });
@@ -173,6 +173,41 @@ describe("terminal RPC", () => {
     vm1.exit("terminal.write", { _tag: "Success", value: null });
     expect(sent.at(-1)).toEqual({ _tag: "Exit", requestId: 2, exit: { _tag: "Success", value: null } });
     expect(rpcClient.cancels.size).toBe(0);
+    hub.close();
+  });
+
+  test("a draft terminal keeps its input and close on the original VM after placement", async () => {
+    const vm1 = fakeVm();
+    const vm2 = fakeVm();
+    const { hub, store, rpc } = setup({ vm1: vm1.backend, vm2: vm2.backend });
+    const { rpcClient } = client();
+    const draft = { threadId: "draft", terminalId: "term-1" };
+    await rpc.handle(rpcClient, request(1, "terminal.open", { ...draft, cwd: "/vms/vm1/workspace/tmp" }));
+    vm1.exit("terminal.open", { _tag: "Success", value: draft });
+    store.setThreadVm("draft", "vm2");
+    await rpc.handle(rpcClient, request(2, "terminal.write", { ...draft, data: "pwd" }));
+    await rpc.handle(rpcClient, request(3, "terminal.close", draft));
+    expect(vm1.sent("terminal.write")).toHaveLength(1);
+    expect(vm1.sent("terminal.close")).toHaveLength(1);
+    vm1.exit("terminal.close", { _tag: "Success", value: null });
+    await rpc.handle(rpcClient, request(4, "terminal.open", { ...draft, cwd: "/vms/vm2/workspace/tmp" }));
+    expect(vm2.sent("terminal.open")).toHaveLength(1);
+    hub.close();
+  });
+
+  test("a first attach holds its VM only until output or cancellation", async () => {
+    const vm = fakeVm();
+    const { hub, leases, rpc } = setup({ vm1: vm.backend });
+    const { rpcClient } = client();
+    const attach = { threadId: "t1", terminalId: "term-1", cwd: "/projects/p1/app" };
+    await rpc.handle(rpcClient, request(1, "terminal.attach", attach));
+    expect(leases.get("vm1")).toBe(1);
+    vm.chunk("terminal.attach", { type: "snapshot", snapshot: { sequence: 1 } });
+    expect(leases.get("vm1")).toBe(0);
+    await rpc.handle(rpcClient, request(2, "terminal.attach", { ...attach, terminalId: "term-2" }));
+    expect(leases.get("vm1")).toBe(1);
+    await rpc.handle(rpcClient, { _tag: "Interrupt", requestId: 2 });
+    expect(leases.get("vm1")).toBe(0);
     hub.close();
   });
 
