@@ -7,7 +7,7 @@ import { assetPrefix, bridgeAssetUrl, heldOwner, relayedAsset, uploadPrefix } fr
 import { bridgeAuth, bridgeScopes, type Hub } from "./hub.ts";
 import { iconOwner, keptIconHeaders } from "./icons.ts";
 import { keptOwner } from "./kept-images.ts";
-import { previewQuery, previewRelay, previewStreamPath } from "./preview.ts";
+import { previewQuery, previewRelay, previewStreamPath, previewTunnelPath, tunnelRelay, tunnelScope } from "./preview.ts";
 import type { Rpc, RpcClient } from "./rpc.ts";
 import { historyPage, latestOrdinal } from "./saved.ts";
 import type { Projection, Wire } from "./types.ts";
@@ -56,7 +56,7 @@ interface Seen {
 }
 
 const pullRequestDiffPath = "/api/pull-requests/diff";
-const knownPaths = new Set(["/ws", "/oauth/token", "/.well-known/t3/environment", "/api/auth/session", "/api/orchestration/shell", "/api/projects", "/api/projects/mutate", pullRequestDiffPath, previewStreamPath]);
+const knownPaths = new Set(["/ws", "/oauth/token", "/.well-known/t3/environment", "/api/auth/session", "/api/orchestration/shell", "/api/projects", "/api/projects/mutate", pullRequestDiffPath, previewStreamPath, previewTunnelPath]);
 
 /**
  * A path as the log shows it. Ids are folded, and an upload or asset URL's token, which is what lets anyone send or
@@ -95,7 +95,7 @@ export const isT3Path = (path: string) => path === "/ws" || path === "/oauth/tok
  */
 export class T3Gateway {
   private readonly sockets = new Set<ClientSocket>();
-  /** Open preview streams, which end with their device's access like its RPC sockets. */
+  /** Open preview streams and loopback tunnels, which end with their device's access like its RPC sockets. */
   private readonly streams = new Set<{ clientId: string; end: (code: number, reason: string) => void }>();
   private readonly expiry: ReturnType<typeof setInterval>;
   /**
@@ -217,6 +217,7 @@ export class T3Gateway {
       return json({ error: "websocket_required" }, 400);
     }
     if (path === previewStreamPath) return this.previewStream(request, url, relay, seen);
+    if (path === previewTunnelPath) return this.previewTunnel(request, url, relay, seen);
     // Signed URLs, as on T3: the token in the path is the credential, and clients send no bearer with them.
     if (path.startsWith(uploadPrefix) && request.method === "POST") return this.upload(request, path.slice(uploadPrefix.length), seen);
     const asset = bridgeAssetUrl.exec(path);
@@ -295,6 +296,62 @@ export class T3Gateway {
     const upgraded = relay(request, stream.viewer);
     if (upgraded !== null) return upgraded;
     this.streams.delete(stream);
+    seen.refusal = { reason: "not a WebSocket upgrade", clientId };
+    return json({ error: "websocket_required" }, 400);
+  }
+
+  /**
+   * One TCP connection from T3's desktop app to a server on a VM, named by the port clients see it on (see
+   * `LocalServers`), through that VM's own tunnel and no other. Refused as T3 refuses: 400 without an upgrade or a
+   * port, 403 without the scope, and 404 marked as a refused port for any port no awake VM lists now, which is also
+   * how the desktop app learns VM Bridge is not on its own machine. The VM's side opens before the upgrade, so a
+   * server that is gone fails the handshake rather than an open socket.
+   */
+  private async previewTunnel(request: Request, url: URL, relay: WatchUpgrade, seen: Seen) {
+    const port = Number(url.searchParams.get("port") ?? Number.NaN);
+    if (request.headers.get("upgrade")?.toLowerCase() !== "websocket" || !Number.isInteger(port) || port < 1 || port > 65_535) {
+      seen.refusal = { reason: "not a tunnel request" };
+      return new Response("Bad Request", { status: 400 });
+    }
+    // Reusable until it expires: the desktop app opens a page's connections with one ticket.
+    const redeemed = this.clients.redeemTicket(url.searchParams.get("wsTicket") ?? "", "media", true);
+    if ("refused" in redeemed) {
+      seen.refusal = redeemed.refused;
+      return unauthenticated();
+    }
+    const { clientId } = redeemed;
+    if (!bridgeScopes.includes(tunnelScope)) {
+      seen.refusal = { reason: `no ${tunnelScope} scope`, clientId };
+      return json({ code: "insufficient_scope", requiredScope: tunnelScope, requiredPermission: tunnelScope, traceId: crypto.randomUUID() }, 403);
+    }
+    const target = await this.rpc.localServers.target(port);
+    if (!target) {
+      seen.refusal = { reason: `port ${port} is not a server an awake VM lists`, clientId };
+      return new Response(`Nothing accepted a connection on loopback port ${port}.`, { status: 404, headers: { "x-t3-tunnel-port-refused": "1" } });
+    }
+    const vm = await target.backend.media(previewTunnelPath, new URLSearchParams({ port: String(target.vmPort) }));
+    // The device may have been removed while the VM's side opened.
+    if (!this.clients.valid(clientId)) {
+      vm.close();
+      seen.refusal = { reason: "device removed or its session expired", clientId };
+      return unauthenticated();
+    }
+    // A VM that is no longer awake lists no servers, so its tunnels end with it.
+    const offline = (vmId: string) => {
+      if (vmId === target.vmId) tunnel.end(1001, "The VM went to sleep");
+    };
+    const tunnel = {
+      clientId,
+      ...tunnelRelay(vm, () => {
+        this.streams.delete(tunnel);
+        this.hub.off("offline", offline);
+      }),
+    };
+    this.streams.add(tunnel);
+    this.hub.on("offline", offline);
+    const upgraded = relay(request, tunnel.viewer);
+    if (upgraded !== null) return upgraded;
+    tunnel.end(1011, "");
     seen.refusal = { reason: "not a WebSocket upgrade", clientId };
     return json({ error: "websocket_required" }, 400);
   }
