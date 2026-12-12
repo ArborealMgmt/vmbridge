@@ -161,6 +161,32 @@ function readThrough(reader: Pick<ReadableStreamDefaultReader<Uint8Array>, "read
   };
 }
 
+async function openTestSocket(gateway: OpenCodeGateway, password: string) {
+  const greeting = Promise.withResolvers<string>();
+  const closed = Promise.withResolvers<void>();
+  const headers = { authorization: basic(password), upgrade: "websocket" };
+  const response = await gateway.fetch(new Request("http://bridge.test/api/socket", { headers }), (_request, viewer) => {
+    viewer.opened({
+      send: () => greeting.reject(new Error("Expected a text frame")),
+      sendText: (text) => greeting.resolve(text),
+      close: () => closed.resolve(),
+    });
+    return undefined;
+  });
+  expect(response).toBeUndefined();
+  expect(await Promise.race([greeting.promise, closed.promise, Bun.sleep(1000)])).toBe("connected");
+  return closed;
+}
+
+async function openHeldEvents(gateway: OpenCodeGateway, password: string) {
+  const events = await send(gateway, "/api/event?hold", { headers: { authorization: basic(password) } });
+  expect(events.status).toBe(200);
+  expect(events.headers.get("content-type")).toBe("text/event-stream");
+  const reader = events.body!.getReader();
+  expect(await readThrough(reader)("\n\n")).toContain("server.connected");
+  return reader;
+}
+
 async function expectNoSecrets(response: Response) {
   const text = (await response.text()) + JSON.stringify([...response.headers]);
   for (const secret of secrets) expect(text).not.toContain(secret);
@@ -1028,19 +1054,8 @@ describe("OpenCode gateway", () => {
     const session = issueSession(projectPassword, "p1", null);
     clock.mockReturnValue(now);
     try {
-      const authorization = basic(session);
-      const opened = Promise.withResolvers<void>();
-      const closed = Promise.withResolvers<void>();
-      await gateway.fetch(new Request("http://bridge.test/api/socket", { headers: { authorization, upgrade: "websocket" } }), (_request, viewer) => {
-        viewer.opened({ send: () => opened.resolve(), close: () => closed.resolve() });
-        return undefined;
-      });
-      await opened.promise;
-      const events = await send(gateway, "/api/event?hold", { headers: { authorization } });
-      expect(events.status).toBe(200);
-      expect(events.headers.get("content-type")).toBe("text/event-stream");
-      const reader = events.body!.getReader();
-      expect(await readThrough(reader)("\n\n")).toContain("server.connected");
+      const closed = await openTestSocket(gateway, session);
+      const reader = await openHeldEvents(gateway, session);
       clock.mockReturnValue(now + 101);
       const drained = (async () => {
         while (!(await reader.read()).done) continue;
@@ -1056,27 +1071,10 @@ describe("OpenCode gateway", () => {
   test("rotating a password closes its paired socket and held stream within 500 ms, leaving other projects connected", async () => {
     const { store, gateway } = setup();
     store.addProjectVm("p2", "vm1");
-    const open = async (password: string) => {
-      const connected = Promise.withResolvers<void>();
-      const closed = Promise.withResolvers<void>();
-      const headers = { authorization: basic(password), upgrade: "websocket" };
-      await gateway.fetch(new Request("http://bridge.test/api/socket", { headers }), (_request, viewer) => {
-        viewer.opened({
-          send: () => connected.reject(new Error("Expected a text frame")),
-          sendText: (text) => (text === "connected" ? connected.resolve() : connected.reject(new Error("Unexpected greeting"))),
-          close: () => closed.resolve(),
-        });
-        return undefined;
-      });
-      await connected.promise;
-      return closed;
-    };
     const session = issueSession(projectPassword, "p1", null);
-    const one = await open(session);
-    const two = await open("other-pass");
-    const events = await send(gateway, "/api/event?hold", { headers: { authorization: basic(projectPassword) } });
-    const reader = events.body!.getReader();
-    await reader.read();
+    const one = await openTestSocket(gateway, session);
+    const two = await openTestSocket(gateway, "other-pass");
+    const reader = await openHeldEvents(gateway, projectPassword);
     const drained = (async () => {
       while (!(await reader.read()).done) continue;
     })();
