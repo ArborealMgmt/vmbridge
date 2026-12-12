@@ -362,7 +362,14 @@ describe("OpenCode gateway", () => {
     const session = new Request("https://bridge.test/api/auth/session", { headers: { cookie: "vmb_opencode=stale" } });
     expect(matchOpenCodeRequest(session)).toBeNull();
     expect(matchOpenCodeRequest(new Request("https://bridge.test/api/session", { headers: session.headers }))).not.toBeNull();
-    expect(matchOpenCodeRequest(new Request("https://oc-test.oc.example/api/auth/session", { headers: session.headers }), "oc.example")).not.toBeNull();
+    const host = projectHost("p1", "oc.example");
+    expect(matchOpenCodeRequest(new Request(`https://${host}/api/auth/session`, { headers: session.headers }), "oc.example")).not.toBeNull();
+  });
+
+  test("a shared Worker under the OpenCode domain keeps dashboard routes", () => {
+    for (const host of ["dashboard.oc.example", "oc-test.oc.example", "nested." + projectHost("p1", "oc.example")]) {
+      expect(matchOpenCodeRequest(new Request(`https://${host}/dashboard`), "oc.example")).toBeNull();
+    }
   });
 
   test("the T3 browser keeps its root preflights", () => {
@@ -484,6 +491,7 @@ describe("OpenCode gateway", () => {
     const welcomed = Promise.withResolvers<void>();
     const pending = Promise.withResolvers<void>();
     const aborted = Promise.withResolvers<void>();
+    const expiring = Promise.withResolvers<void>();
     const frame = (type: string, stream: string) => new TextEncoder().encode("data: " + JSON.stringify({ type, data: { stream } }) + "\n\n");
     const source = Bun.serve({
       hostname: "127.0.0.1",
@@ -506,6 +514,7 @@ describe("OpenCode gateway", () => {
               }
               controller.enqueue(frame("server.connected", name));
               if (name === "source-1") welcomed.resolve();
+              if (name === "source-3") expiring.resolve();
             },
           }),
           { headers: { "content-type": "text/event-stream" } },
@@ -564,7 +573,27 @@ describe("OpenCode gateway", () => {
       expect(await Promise.race([aborted.promise.then(() => true), Bun.sleep(500).then(() => false)])).toBe(true);
       expect((await concurrent).status).toBe(499);
       expect(feeds.size).toBe(3);
-      shared.enqueue(frame("still-shared", "source-0"));
+
+      // The stream uses the project password, but the POST may expire while waiting for a frame boundary.
+      shared.enqueue(new TextEncoder().encode("data: "));
+      expect(await third.read(": ")).toBe("data: ");
+      const now = Date.now();
+      const clock = spyOn(Date, "now").mockReturnValue(now - sessionSeconds * 1000 + 100);
+      try {
+        const session = issueSession(projectPassword, "p1", null);
+        clock.mockReturnValue(now);
+        const post = send(gateway, "/api/experimental/space/subscribe", {
+          method: "POST",
+          headers: { authorization: basic(session) },
+          body: JSON.stringify({ stream: third.stream, spaces: [{ space: "three" }] }),
+        });
+        expect(await Promise.race([expiring.promise.then(() => true), Bun.sleep(1000)])).toBe(true);
+        clock.mockReturnValue(now + 101);
+        expect(await Promise.race([post.then((response) => response.status), Bun.sleep(1000)])).toBe(401);
+      } finally {
+        clock.mockRestore();
+      }
+      shared.enqueue(new TextEncoder().encode('{"type":"still-shared"}\n\n'));
       expect(await third.read("\n\n")).toContain("still-shared");
       await third.reader.cancel();
       await second.reader.cancel();
@@ -1160,6 +1189,9 @@ describe("OpenCode gateway", () => {
     for (const invalid of [
       path + query.replace("editor", "other"),
       path + query + "&location[directory]=/other",
+      path + query + "&location[directory]=/workspace/app&location[directory]=/workspace/app",
+      path + query + "&location[workspace]=other",
+      path + query + "&name=editor",
       "/opencode/p2" + path + query,
       "/api/pty/1/connect" + query,
     ]) {
@@ -1169,6 +1201,10 @@ describe("OpenCode gateway", () => {
     expect(await upgrade(path + query)).toBeUndefined();
     expect(socket).toHaveBeenCalledWith(path + "?name=editor&location%5Bdirectory%5D=%2Fworkspace%2Fapp", undefined, true);
     expect((await upgrade(path + query))?.status).toBe(401);
+    const scoped = path + "?name=editor&ticket=" + (await issue()) + "&location[directory]=/workspace/app";
+    expect(await upgrade(scoped)).toBeUndefined();
+    expect(socket).toHaveBeenLastCalledWith(path + "?name=editor&location%5Bdirectory%5D=%2Fworkspace%2Fapp", undefined, true);
+    expect((await upgrade(scoped))?.status).toBe(401);
     const moved = await issue();
     store.setCheckout("p1", "vm1", "/workspace/moved");
     expect((await upgrade(path + "?name=editor&ticket=" + moved))?.status).toBe(401);
@@ -1176,8 +1212,26 @@ describe("OpenCode gateway", () => {
     const old = await issue();
     store.setOpenCodePassword("p1", "rotated");
     expect((await upgrade(path + "?name=editor&ticket=" + old))?.status).toBe(401);
-    expect(socket).toHaveBeenCalledTimes(1);
+    expect(socket).toHaveBeenCalledTimes(2);
     expect(asked).toHaveLength(0);
+  });
+
+  test("an MCP ticket reports only the time left on the issuing session", async () => {
+    const { gateway, store, fleet } = setup();
+    store.setCheckout("p1", "vm1", "/workspace/app");
+    const running = await fleet.opencode("vm1");
+    fleet.readyOpenCode = () => running;
+    const now = Date.now();
+    const clock = spyOn(Date, "now").mockReturnValue(now - sessionSeconds * 1000 + 10_000);
+    try {
+      const session = issueSession(projectPassword, "p1", null);
+      clock.mockReturnValue(now);
+      const headers = { authorization: basic(session), "x-opencode-ticket": "1" };
+      const response = await send(gateway, "/api/experimental/client-mcp/token?name=editor", { method: "POST", headers });
+      expect(await response.json()).toMatchObject({ data: { expires_in: 10 } });
+    } finally {
+      clock.mockRestore();
+    }
   });
 
   test("MCP requests outside the default checkout ticket flow keep OpenCode's validation", async () => {
@@ -1201,12 +1255,14 @@ describe("OpenCode gateway", () => {
     store.setCheckout("p1", "vm1", "/workspace/app");
     const sockets: EventTarget[] = [];
     const opened: (string | null)[] = [];
-    const upstream = new OpenCodeServer("vm1", preview(1234), vmPassword, async (url) => {
-      opened.push(url.searchParams.get("name"));
-      const socket = new EventTarget();
-      sockets.push(socket);
-      return Object.assign(socket, { close() {}, send() {} }) as unknown as WebSocket;
-    });
+    const previewServer = (port: number) =>
+      new OpenCodeServer("vm1", preview(port), vmPassword, async (url) => {
+        opened.push(url.searchParams.get("name"));
+        const socket = new EventTarget();
+        sockets.push(socket);
+        return Object.assign(socket, { close() {}, send() {} }) as unknown as WebSocket;
+      });
+    let upstream = previewServer(1234);
     fleet.readyOpenCode = () => upstream;
     const viewers: Viewer[] = [];
     const connect = async (path: string) => {
@@ -1219,7 +1275,10 @@ describe("OpenCode gateway", () => {
     };
     const path = "/api/experimental/client-mcp";
     try {
-      for (let i = 0; i < 43; i++) await connect(path + "?name=test" + i);
+      for (let i = 0; i < 43; i++) {
+        if (i === 40) upstream = previewServer(5678);
+        await connect(path + "?name=test" + i);
+      }
       expect(sockets).toHaveLength(40);
       await connect("/api/socket");
       expect(sockets).toHaveLength(41);

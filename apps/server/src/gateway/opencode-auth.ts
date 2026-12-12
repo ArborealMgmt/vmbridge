@@ -84,5 +84,5 @@ export function projectHost(id: string, domain: string) {
 
 export function dedicatedHost(url: URL, domain?: string) {
   const host = openCodeDomain(domain);
-  return !!host && url.hostname.endsWith("." + host);
+  return !!host && /^oc-[a-f0-9]{24}\.(.+)$/.exec(url.hostname)?.[1] === host;
 }

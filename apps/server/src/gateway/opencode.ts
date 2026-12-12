@@ -406,7 +406,7 @@ export class OpenCodeGateway {
   // These keys never leave this gateway. Keep only a keyed digest, even for a reused peer.
   private readonly readSecret = typeof Bun === "undefined" ? null : crypto.getRandomValues(new Uint8Array(32));
   private readonly reads = new Map<string, PreparedRead>();
-  private readonly mcpStarts = new WeakMap<OpenCodeServer, McpStarts>();
+  private readonly mcpStarts = new Map<string, McpStarts>();
   private readonly probes = new WeakMap<OpenCodeServer, Probe>();
 
   constructor(
@@ -459,6 +459,7 @@ export class OpenCodeGateway {
     for (const [key, read] of this.reads) if (read.server.vmId === vmId) this.dropRead(key);
     this.ends.get(vmId)?.abort();
     this.ends.delete(vmId);
+    this.mcpStarts.delete(vmId);
     for (const relay of this.relays) if (relay.vmId === vmId) relay.end(1001, reason);
   }
 
@@ -759,8 +760,13 @@ export class OpenCodeGateway {
       return unauthorized(request);
     if (issued && identity && issued.projectId !== identity.projectId) return unauthorized(request);
     const mcp = issued?.mcp;
-    if (mcp && (!upgrade || pathname !== clientMcp || target.worktree || url.searchParams.size !== 2 || url.searchParams.get("name") !== mcp.name)) {
-      return unauthorized(request);
+    if (mcp) {
+      const query = url.searchParams;
+      if (!upgrade || pathname !== clientMcp || target.worktree || query.get("name") !== mcp.name) return unauthorized(request);
+      // Clients can echo the ticket's location. No extra keys or repeated values are allowed.
+      const directory = query.get(locationKey);
+      if (directory !== null && directory !== mcp.folder) return unauthorized(request);
+      if (query.size !== (directory === null ? 2 : 3)) return unauthorized(request);
     }
     const owner = issued ?? identity;
     if (owner?.worktree) {
@@ -913,9 +919,11 @@ export class OpenCodeGateway {
       if (name && /^[a-zA-Z0-9_-]{1,128}$/.test(name) && this.fleet.readyOpenCode(vmId) === server) {
         this.touch(vmId);
         const key = randomBytes(32).toString("base64url");
-        const expires = Math.min(sessionExpires, Date.now() + 60_000);
+        const now = Date.now();
+        const expires = Math.min(sessionExpires, now + 60_000);
         this.saveTicket(key, { projectId: project.id, worktree: null, vmId, expires, sessionExpires, grant, mcp: { name, folder, server } });
-        return Response.json({ location: { directory: folder }, data: { ticket: key, expires_in: 60 } }, { headers: { "cache-control": "no-store" } });
+        const data = { ticket: key, expires_in: Math.floor((expires - now) / 1000) };
+        return Response.json({ location: { directory: folder }, data }, { headers: { "cache-control": "no-store" } });
       }
     }
     // Never forward a bridge ticket or use client-supplied fields to build its authenticated upstream URL.
@@ -932,10 +940,10 @@ export class OpenCodeGateway {
         });
       let starts: McpStarts | undefined;
       if (pathname === clientMcp) {
-        starts = this.mcpStarts.get(server);
+        starts = this.mcpStarts.get(vmId);
         if (!starts) {
           starts = new McpStarts();
-          this.mcpStarts.set(server, starts);
+          this.mcpStarts.set(vmId, starts);
         }
       }
       return this.socket(request, relay, project.id, vmId, open, seen, sessionExpires, starts);
@@ -951,7 +959,7 @@ export class OpenCodeGateway {
       }
     }
     if (request.method === "POST" && (pathname === "/api/experimental/space/subscribe" || pathname === "/api/experimental/space/unsubscribe")) {
-      return this.subscription(request, project.id, vmId, server, path, seen, pathname.endsWith("/subscribe"));
+      return this.subscription(request, project.id, server, path, seen, pathname.endsWith("/subscribe"), sessionExpires);
     }
     const key = identity && waking && placed === vmId ? this.readKey(request) : undefined;
     if (key && identity) {
@@ -1013,19 +1021,24 @@ export class OpenCodeGateway {
   }
 
   // A held connection outlives the upstream subscription. Translate only the ID for this project and VM.
-  private async subscription(request: Request, projectId: string, vmId: string, server: OpenCodeServer, path: string, seen: Seen, subscribe: boolean) {
+  private async subscription(request: Request, projectId: string, server: OpenCodeServer, path: string, seen: Seen, subscribe: boolean, expires: number) {
     const access = this.connectionsFor(projectId).end.signal;
     const body = (await request
       .clone()
       .json()
       .catch(() => null)) as { stream?: string; spaces?: unknown[] } | null;
-    if (access.aborted) return unauthorized(request);
+    if (access.aborted || expires <= Date.now()) return unauthorized(request);
     const streams = this.connections.get(projectId)?.streams;
-    const stream = body?.stream && streams && [...streams].find((item) => item.vmId === vmId && item.clientId === body.stream);
+    const stream = body?.stream && streams && [...streams].find((item) => item.vmId === server.vmId && item.clientId === body.stream);
     if (!stream || !body || !Array.isArray(body.spaces)) return problem(400, "Unknown event stream");
-    const ready = await stream.isolate(server, request.signal);
+    // The POST can have a shorter lifetime than the reader. Cancel only this caller's wait.
+    const deadline = Number.isFinite(expires) ? new AbortController() : undefined;
+    const signal = deadline ? AbortSignal.any([request.signal, deadline.signal]) : request.signal;
+    const cancelExpiry = deadline && closeAtExpiry(expires, () => deadline.abort());
+    const ready = await stream.isolate(server, signal).finally(cancelExpiry);
+    if (access.aborted || expires <= Date.now()) return unauthorized(request);
     if (request.signal.aborted) return problem(499, "The client stopped waiting.");
-    if (!ready || !stream.upstreamId || access.aborted) return tryAgain("The event stream is connecting.");
+    if (!ready || !stream.upstreamId) return tryAgain("The event stream is connecting.");
     const mapped = new Request(request, { body: JSON.stringify({ ...body, stream: stream.upstreamId }) });
     const response = await this.forward(mapped, projectId, server, path, seen);
     if (response.ok) {
