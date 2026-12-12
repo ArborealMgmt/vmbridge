@@ -41,6 +41,8 @@ import { syncSkills } from "./vm/skills.ts";
 import { checkoutRoot, cloneProgram, credentialsFingerprint, prepareVm, quote, readCodexAuth, runProgram, resolveT3Version, startT3, t3Port, writeCodexAuth, writeCredentials, type VmCredentials } from "./vm/runtime.ts";
 
 type FleetEvents = {
+  /** The VM can serve OpenCode, even if T3 has not connected yet. */
+  prepared: [vmId: string];
   /** A VM's T3 server is connected and subscribed. */
   awake: [vmId: string];
   /** A VM went to sleep, disconnected, or was removed. */
@@ -653,6 +655,12 @@ export class Fleet extends EventEmitter<FleetEvents> {
     watch = stopwatch("connect", vm.id),
     prepared: (box: Box) => void = () => {},
   ): Promise<Backend> {
+    // Resolve the provider URL while reading credentials and preparing the checkout.
+    if (this.openCodeWakes.has(vm.id)) {
+      const preview = this.openCodePreview(vm.provider, box);
+      preview.catch(() => {});
+      this.openCodePreviews.set(box, preview);
+    }
     // Codex on this VM may have refreshed its own tokens while VM Bridge could not reach it. Refreshing here with the
     // refresh token that retired would fail, so take the VM's first. Otherwise `prepareVm` keeps the newer file.
     if (this.agents.codexDue()) {
@@ -663,11 +671,6 @@ export class Fleet extends EventEmitter<FleetEvents> {
     const credentials = await this.credentials(vm.provider);
     const fingerprint = credentialsFingerprint(credentials, this.store.encryption);
     this.emit("wakeDetail", vm.id, "Preparing the VM");
-    if (this.openCodeWakes.has(vm.id)) {
-      const preview = this.openCodePreview(vm.provider, box);
-      preview.catch(() => {});
-      this.openCodePreviews.set(box, preview);
-    }
     // Woken for OpenCode on a VM it ran on before, so its files and sign-ins are there: it starts beside the preparing.
     const early = this.openCodeWakes.has(vm.id) && vm.opencodePassword && !this.opencodes.has(vm.id) ? this.openCodeFlight(vm.id, () => {}, box) : undefined;
     const [setup, preview] = await Promise.all([prepareVm(box, version, credentials, fingerprint), box.preview(t3Port)]);
@@ -698,6 +701,7 @@ export class Fleet extends EventEmitter<FleetEvents> {
     // Ready for OpenCode, which starts while T3 does. After stopping OpenCode above, so that never stops one started now.
     this.prepared.add(vm.id);
     prepared(box);
+    this.emit("prepared", vm.id);
     this.emit("wakeDetail", vm.id, "Starting T3");
     let server = await startT3(box, vm.t3Token, restart, setup.t3);
     watch.lap("start T3, session");
@@ -1130,9 +1134,11 @@ export class Fleet extends EventEmitter<FleetEvents> {
           .projects()
           .flatMap((project) => project.vms)
           .find((entry) => entry.vmId === vmId)?.checkoutPath ?? checkoutRoot;
-      const deferred = await startOpenCode(box, password, checkout, detail, freshBoot);
+      const state = await startOpenCode(box, password, checkout, detail, freshBoot);
+      const server = new OpenCodeServer(vmId, await preview, password, this.openSocket, state === "deferred" ? Date.now() + 60_000 : undefined);
+      if (state === "listening" && !(await server.answers())) throw new Error("OpenCode did not answer its startup check.");
       this.traffic.record({ kind: "provider", operation: "start OpenCode", vmId, status: "ok", durationMs: Math.round(performance.now() - started) });
-      return new OpenCodeServer(vmId, await preview, password, this.openSocket, deferred ? Date.now() + 60_000 : undefined);
+      return server;
     } catch (error) {
       this.traffic.record({ kind: "provider", operation: "start OpenCode", vmId, status: "error", reason: message(error) });
       throw error;

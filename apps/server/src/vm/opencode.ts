@@ -206,16 +206,16 @@ git worktree prune
 if pushed . ${branch}; then git branch -D ${quote(`opencode/${name}`)} >/dev/null 2>&1 || true; fi
 printf removed`;
 }
-const startPath = `${dir}/start.sh`;
 const pidPath = `${dir}/server.pid`;
 
 // Its data, state and cache live apart from the OpenCode that T3 runs, and from what a 1.x server here left. Its config
 // does not: the skills sync writes OpenCode's instructions to the usual config folder, and the env file sets
 // OPENCODE_CONFIG where a VM needs one. OpenCode keeps OPENCODE_PASSWORD out of the shells its agents run.
-const startScript = `#!/bin/bash
-set -euo pipefail
+const startScript = `set -euo pipefail
+trap "" HUP
+echo $$ > ${pidPath}
 . ${root}/env
-OPENCODE_PASSWORD="$(cat ${passwordPath})"
+OPENCODE_PASSWORD="$(<${passwordPath})"
 export OPENCODE_PASSWORD XDG_DATA_HOME=${dir}/v2/data XDG_STATE_HOME=${dir}/v2/state XDG_CACHE_HOME=${dir}/v2/cache
 cd "$1"
 exec ${openCodeCli} serve --hostname 0.0.0.0 --port ${opencodePort}
@@ -273,37 +273,17 @@ return Number.isFinite(next)?"idle "+next:"idle";
 })().catch(()=>"unknown").then((s)=>process.stdout.write(s))`;
 const probe = `node -e ${quote(probeScript)} ${passwordPath}`;
 
-// The pinned CLI announces its listener on stdout. Watch the fresh log before reading it so an
-// already-started process and one that starts during the read both trigger one authenticated probe.
-const waitScript = `${probeAuth}
-const fs=require("node:fs"), http=require("node:http");
-const log=process.argv[2];
-function fail(text){console.error(text);process.exit(1)}
-const deadline=setTimeout(()=>fail("OpenCode did not answer within 2 minutes."),120000);
-let checking=false;
+// Wait for the pinned CLI's listener. The bridge authenticates through the actual preview and can
+// use that response for the client that woke it. Watch before reading to avoid missing a fast launch.
+const waitScript = `const fs=require("node:fs");
+const log=process.argv[1];
+const deadline=setTimeout(()=>{console.error("OpenCode did not start within 2 minutes.");process.exit(1)},120000);
 const watcher=fs.watch(log,check);
 function check(){
-  if(checking || !fs.readFileSync(log,"utf8").includes("server listening on http://"))return;
-  checking=true;
+  if(!fs.readFileSync(log,"utf8").includes("server listening on http://"))return;
   watcher.close();
-  const req=http.get("http://127.0.0.1:${opencodePort}/api/info",{headers:{authorization:auth}},res=>{
-    if(res.statusCode===401)fail("OpenCode refused VM Bridge's password.");
-    let text="";
-    res.setEncoding("utf8");
-    res.on("data",part=>text+=part);
-    res.on("end",()=>{
-      try{
-        if(res.statusCode===200 && JSON.parse(text).version==="${openCodeCliVersion}"){
-          clearTimeout(deadline);
-          process.stdout.write("up");
-          return;
-        }
-      }catch{}
-      fail("OpenCode returned unexpected startup information.");
-    });
-    res.on("error",()=>fail("OpenCode closed its startup response."));
-  });
-  req.on("error",()=>fail("OpenCode did not answer its startup check."));
+  clearTimeout(deadline);
+  fs.writeSync(1,"listening");
 }
 check()`;
 
@@ -323,7 +303,7 @@ exit 1`;
  * Starts OpenCode in `cwd` unless it answers already, installing it first if the VM lacks it, in one program: on a
  * provider such as Boat each program is several requests. A server that answers with another password, is OpenCode 1,
  * or runs a different version while idle is replaced. An uncertain activity check never stops it. It runs in its
- * own session so it outlives the program. Returns true when an upgrade must wait for active work to finish.
+ * own session so it outlives the program. A new listener still needs a version check through the preview.
  */
 export async function startOpenCode(box: Box, password: string, cwd: string, detail: (text: string) => void = () => {}, freshBoot = false) {
   detail("Starting OpenCode on the VM");
@@ -332,28 +312,28 @@ export async function startOpenCode(box: Box, password: string, cwd: string, det
       box,
       [
         "umask 077",
-        `mkdir -p ${dir} && chmod 700 ${dir}`,
-        put,
-        writes({ [passwordPath]: password, [startPath]: startScript }),
-        `. ${root}/env`,
-        // The CLI's --version starts the full runtime. Keep its successful check until the binary or pin changes.
-        `checked=${dir}/cli/checked-version
-if ! [[ -x ${openCodeCli} && "$checked" -nt ${openCodeCli} && "$(<"$checked")" == "${openCodeCliVersion}" ]]; then
-  ${installOpenCodeCli}
-  printf %s ${openCodeCliVersion} > "$checked"
+        `[[ -d ${dir} ]] || mkdir -p ${dir}
+chmod 700 ${dir}`,
+        // runProgram supplies this comparison on stdin. Keep the password out of process arguments.
+        `if ! [[ -f ${passwordPath} && "$(<${passwordPath})" == ${quote(password)} ]]; then
+${put}
+${writes({ [passwordPath]: password })}
 fi`,
+        `. ${root}/env`,
+        installOpenCodeCli,
         freshBoot ? "state=down" : `state="$(${probe})"; for _ in 1 2; do [ "$state" = unknown ] || break; sleep 1; state="$(${probe})"; done`,
         // In a subshell, as it exits once nothing listens.
         `case "$state" in up) echo up; exit 0 ;; deferred) echo deferred; exit 0 ;; unknown|status*) echo "Could not check OpenCode activity." >&2; exit 1 ;; down) ;; *) (\n${stopScript}\n) ;; esac`,
         `: > ${dir}/server.log`,
-        `setsid nohup bash -c 'echo $$ > ${pidPath}; exec bash ${startPath} "$1"' _ ${quote(cwd)} >> ${dir}/server.log 2>&1 < /dev/null &`,
-        `node -e ${quote(waitScript)} ${passwordPath} ${dir}/server.log`,
+        `setsid bash -c ${quote(startScript)} _ ${quote(cwd)} >> ${dir}/server.log 2>&1 < /dev/null &`,
+        `node -e ${quote(waitScript)} ${dir}/server.log`,
       ].join("\n"),
       "Starting OpenCode",
       10 * 60_000,
     )
   ).trim();
-  return state === "deferred";
+  if (state === "up" || state === "deferred" || state === "listening") return state;
+  throw new Error("OpenCode did not report a startup state.");
 }
 
 /** Explicit sleep can interrupt a busy session. Ask just for timers, even when the idle check would stop early. */

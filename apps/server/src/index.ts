@@ -202,7 +202,7 @@ export async function start(options: StartOptions = {}) {
         if (opencodeRequest) {
           // A request can wait for its VM to wake for longer than the 60 seconds above (see OpenCodeGateway).
           server.timeout(request, 100);
-          return opencode.fetch(request, relay, opencodeRequest);
+          return opencode.fetch(request, relay, opencodeRequest, server);
         }
         if (path === "/") return new Response(null, { status: 302, headers: { location: "/dashboard" } });
         // Routes match exactly, so /dashboard/ would miss. The browser keeps the fragment (onboarding's #code=) across the redirect.

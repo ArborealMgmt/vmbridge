@@ -349,6 +349,134 @@ describe("OpenCode gateway", () => {
     expect(asked).toHaveLength(3);
   });
 
+  test("a keep-alive peer reuses a grant across paths but cannot lend it to another request", async () => {
+    const { gateway, store } = setup();
+    const lookup = spyOn(store, "openCodeProject");
+    const listener = { requestIP: () => ({ address: "127.0.0.1", port: 31241 }) };
+    const read = async (path: string, password?: string) => {
+      const request = new Request("http://bridge.test" + path, { headers: password ? { authorization: basic(password) } : {} });
+      return (await gateway.fetch(request, noUpgrade, undefined, listener))?.status;
+    };
+    expect(await read("/api/info", projectPassword)).toBe(200);
+    expect(await read("/api/location", projectPassword)).toBe(200);
+    expect(lookup).toHaveBeenCalledTimes(1);
+    expect(await read("/api/info")).toBe(401);
+    expect(await read("/api/info", "wrong")).toBe(401);
+    expect(await read("/opencode/p2/api/info", projectPassword)).toBe(401);
+    expect(await read("/api/info", "other-pass")).toBe(200);
+    store.setOpenCodePassword("p2", "replacement");
+    expect(await read("/api/info", "other-pass")).toBe(401);
+    expect(await read("/api/info", "replacement")).toBe(200);
+  });
+
+  test("only matching location reads overlap, and a later read reaches OpenCode again", async () => {
+    const { gateway, store, fleet } = setup();
+    store.addProjectVm("p2", "vm1");
+    for (const id of ["p1", "p2"]) store.setCheckout(id, "vm1", "/workspace/" + id);
+    const server = await fleet.opencode("vm1");
+    fleet.readyOpenCode = () => server;
+    const read = (password: string) => send(gateway, "/api/location", { headers: { authorization: basic(password) } });
+    const responses = await Promise.all([read(projectPassword), read(projectPassword), read("other-pass")]);
+    expect(asked).toHaveLength(2);
+    expect(asked.map((r) => new URL(r.path, "http://vm").searchParams.get("location[directory]")).sort()).toEqual(["/workspace/p1", "/workspace/p2"]);
+    for (const response of responses) {
+      expect(response.headers.has("set-cookie")).toBe(false);
+      expect(await response.json()).toEqual({ path: "/api/location" });
+    }
+    await read(projectPassword);
+    expect(asked).toHaveLength(3);
+  });
+
+  test("a VM prepared by another client reattaches waiting subscribers before the next heartbeat", async () => {
+    const { gateway, fleet } = setup({ awake: false });
+    const response = await send(gateway, "/api/event?hold", { headers: { authorization: basic(projectPassword) } });
+    const reader = response.body!.getReader();
+    const read = readThrough(reader);
+    try {
+      expect(await read("\n\n")).toContain("server.connected");
+      expect(asked).toHaveLength(0);
+      await fleet.machine("vm1");
+      const server = await fleet.opencode("vm1");
+      fleet.readyOpenCode = () => server;
+      fleet.emit("prepared", "vm1");
+      expect(await Promise.race([read("\n\n"), Bun.sleep(500).then(() => "")])).toContain("evt_2");
+    } finally {
+      await reader.cancel();
+    }
+  });
+
+  test("a private space subscription splits from a shared event stream before the POST", async () => {
+    const feeds = new Map<string, ReadableStreamDefaultController<Uint8Array>>();
+    const pending = Promise.withResolvers<void>();
+    const aborted = Promise.withResolvers<void>();
+    const frame = (type: string, stream: string) => new TextEncoder().encode("data: " + JSON.stringify({ type, data: { stream } }) + "\n\n");
+    const source = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      async fetch(request) {
+        if (request.method === "POST") {
+          const { stream } = (await request.json()) as { stream: string };
+          feeds.get(stream)?.enqueue(frame("private", stream));
+          return Response.json({ stream });
+        }
+        return new Response(
+          new ReadableStream<Uint8Array>({
+            start(controller) {
+              const name = "source-" + feeds.size;
+              feeds.set(name, controller);
+              if (name === "source-2") {
+                request.signal.addEventListener("abort", () => aborted.resolve(), { once: true });
+                pending.resolve();
+                return;
+              }
+              controller.enqueue(frame("server.connected", name));
+            },
+          }),
+          { headers: { "content-type": "text/event-stream" } },
+        );
+      },
+    });
+    const { gateway } = setup({ port: source.port });
+    const headers = { authorization: basic(projectPassword) };
+    const listen = async () => {
+      const response = await send(gateway, "/api/event", { headers });
+      const reader = response.body!.getReader();
+      const read = readThrough(reader);
+      const hello = JSON.parse((await read("\n\n")).slice(6)) as { data: { stream: string } };
+      return { reader, read, stream: hello.data.stream };
+    };
+    try {
+      const first = await listen();
+      const second = await listen();
+      expect(second.stream).not.toBe(first.stream);
+      expect(feeds.size).toBe(1);
+      const reply = await send(gateway, "/api/experimental/space/subscribe", {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ stream: first.stream, spaces: [{ space: "one" }] }),
+      });
+      expect(await reply.json()).toEqual({ stream: "source-1" });
+      expect(await first.read("\n\n")).toContain("private");
+      await first.reader.cancel();
+      feeds.get("source-0")!.enqueue(frame("public", "source-0"));
+      expect(await second.read("\n\n")).toContain("public");
+      const third = await listen();
+      const separating = send(gateway, "/api/experimental/space/subscribe", {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ stream: third.stream, spaces: [{ space: "two" }] }),
+      });
+      await pending.promise;
+      await third.reader.cancel();
+      expect(await Promise.race([aborted.promise.then(() => true), Bun.sleep(500).then(() => false)])).toBe(true);
+      expect((await separating).status).toBe(503);
+      await second.reader.cancel();
+    } finally {
+      gateway.disconnect("p1");
+      source.stop(true);
+    }
+  });
+
   test("only simultaneous, matching VM info probes share work and each client gets its own project URL", async () => {
     const { gateway, store, fleet } = setup();
     store.addProjectVm("p2", "vm1");
