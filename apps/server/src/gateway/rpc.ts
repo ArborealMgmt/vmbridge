@@ -15,6 +15,7 @@ import { KeptImages } from "./kept-images.ts";
 import { KeybindingError, removeKeybinding, upsertKeybinding, type KeybindingRule, type ResolvedKeybinding } from "./keybindings.ts";
 import { projectForPath, projectRoot, vmForPath } from "./paths.ts";
 import { githubName, githubRepository, type RemoteBranches } from "./repos.ts";
+import type { Terminals } from "./terminals.ts";
 import { str, threadsOf, type Projection, type Row, type Wire } from "./types.ts";
 
 /** One connected T3 client socket. */
@@ -129,6 +130,8 @@ export class Rpc {
     private readonly githubConnected: () => boolean,
     /** Answers the composer's file search while a VM sleeps. Without it, that search fails as any read of a sleeping VM. */
     private readonly files?: FileTrees,
+    /** T3's terminals on the VMs. Without it, terminal requests are refused as any request VM Bridge does not support. */
+    terminals?: Terminals,
   ) {
     this.savedSearch = new SavedThreadSearch((threadId, vmId) => hub.store.projection<Projection>(threadId, vmId));
     this.local = {
@@ -220,6 +223,7 @@ export class Rpc {
         const vmId = this.hub.store.threadVm(String(call.payload.threadId));
         return vmId && this.hub.fleet.backend(vmId) ? this.forward(call) : this.reply(call, { cancelled: false });
       },
+      ...terminals?.handlers,
       "filesystem.browse": (call) => this.browse(call),
       "filesystem.getMetadata": (call) => this.metadata(call),
       "vcs.listRefs": (call) => this.listRefs(call),
