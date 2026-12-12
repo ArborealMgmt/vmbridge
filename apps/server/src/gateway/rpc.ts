@@ -979,16 +979,25 @@ export class Rpc {
       this.traffic.record({ kind: "rpc", operation: call.tag, clientId: client.clientId, vmId, status: ok ? "ok" : "error", reason, durationMs: Math.round(performance.now() - started) });
     // Held until T3 answers, so the VM does not go back to sleep in between.
     const release = this.hub.fleet.lease(vmId);
+    const id = String(call.id);
+    let interrupted = false;
+    const pending = () => {
+      interrupted = true;
+    };
+    if (!backend && !early) client.cancels.set(id, pending);
     try {
       backend ??= await this.hub.fleet.ensure(vmId);
     } catch (error) {
       release();
+      if (interrupted) return;
       if (!early) throw error;
       return record(false, `not sent, the VM did not wake: ${message(error)}`);
+    } finally {
+      if (client.cancels.get(id) === pending) client.cancels.delete(id);
     }
     // Waking can take a minute. A device that left or was removed meanwhile gets nothing sent for it, unless its answer
     // was already accepted.
-    if (!early && !client.open()) return release();
+    if (!early && (interrupted || !client.open())) return release();
     let done = false;
     let stop: () => void;
     try {
@@ -997,7 +1006,7 @@ export class Rpc {
         if (frame._tag !== "Exit") return;
         done = true;
         release();
-        client.cancels.delete(String(call.id));
+        if (!early) client.cancels.delete(id);
         record((frame.exit as Wire | undefined)?._tag === "Success");
       });
     } catch (error) {
@@ -1007,7 +1016,7 @@ export class Rpc {
     }
     call.forwarded = true;
     if (!done && !early) {
-      client.cancels.set(String(call.id), () => {
+      client.cancels.set(id, () => {
         release();
         stop();
       });
@@ -1329,6 +1338,9 @@ export class Rpc {
     client.cancels.set(requestId, pending);
     try {
       await this.sendToVm(call, () => interrupted || !client.open());
+    } catch (error) {
+      if (!interrupted && client.open()) throw error;
+      if (tag === "orchestration.launchThread") this.hub.reportSetup(String(payload.threadId), "The launch was interrupted.", "failed");
     } finally {
       if (client.cancels.get(requestId) === pending) client.cancels.delete(requestId);
     }
@@ -1348,6 +1360,10 @@ export class Rpc {
       ? await this.hub.scheduleTarget(tag, payload).then((vmId) => ({ vmId, payload: this.hub.into(payload, vmId) }))
       : await this.hub.prepare(tag, payload, mutating && !intentional, progress);
     const { vmId } = routed;
+    if (stopped()) {
+      if (launching) this.hub.reportSetup(launching, "The launch was interrupted.", "failed");
+      return;
+    }
 
     const awake = Boolean(this.hub.fleet.backend(vmId));
     if (!mutating && !awake) {
@@ -1356,6 +1372,7 @@ export class Rpc {
       const cached = tag === "orchestration.getThreadProjection" ? this.hub.store.projection(String(payload.threadId), vmId) : null;
       if (cached) return this.reply(call, this.hub.out(cached, vmId));
       const found = tag === "projects.searchEntries" ? await this.searchAsleep(payload, vmId) : undefined;
+      if (stopped()) return;
       if (found) return this.reply(call, found);
       if (!pullRequestPage.has(tag)) throw new Error("This VM is asleep. Sending a message wakes it.");
     }
