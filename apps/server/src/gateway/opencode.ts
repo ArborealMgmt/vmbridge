@@ -81,13 +81,20 @@ const ticketed = [
 /** As `opencode pair`'s codes: one use, for five minutes. */
 const pairingMs = 5 * 60_000;
 const browserTunnel = "/api/experimental/browser/tunnel";
+const clientMcp = "/api/experimental/client-mcp";
 const machineLink = "/api/experimental/machine/link";
 const machineFile = "/api/experimental/machine/file/read";
 const ticketRoute = (path: string) => ticketed.some((pattern) => pattern.test(path)) || path === machineFile;
 const issuesTicket = /^\/api\/(?:pty\/[\w-]+\/connect-token|experimental\/(?:persistent-pty\/[\w-]+\/connect-token|client-mcp\/token|machine\/file\/ticket))$/;
 type Destination = { projectId: string; worktree: Worktree | null };
 type Identity = Destination & { expires: number };
-type Ticket = Destination & { vmId: string; expires: number; sessionExpires: number; grant: symbol };
+type Ticket = Destination & {
+  vmId: string;
+  expires: number;
+  sessionExpires: number;
+  grant: symbol;
+  mcp?: { name: string; folder: string; server: OpenCodeServer };
+};
 
 // A session can last longer than the largest delay supported by setTimeout.
 function closeAtExpiry(expires: number, close: () => void) {
@@ -307,13 +314,22 @@ class McpStarts {
   }
 
   schedule(open: () => Promise<WebSocket>) {
+    // Release the opener after one call. It closes over the request and otherwise lives as long as the relay.
+    let start: typeof open | undefined = open;
     let cancelled = false;
     let release: (() => void) | undefined;
     const connect = async () => {
-      if (cancelled) return null;
-      if (this.active >= 64) {
+      if (cancelled || !start) return null;
+      const begin = start;
+      start = undefined;
+      if (this.active >= 40) {
         const slot = Promise.withResolvers<void>();
         this.waiting.add(slot.resolve);
+        // A large backlog needs more parallel opens, but flooding OpenCode delays the first frames on existing clients.
+        if (this.active < 256 && this.waiting.size >= 3 * this.active) {
+          this.active++;
+          this.advance();
+        }
         release = () => {
           if (this.waiting.delete(slot.resolve)) slot.reject(new Error("MCP client disconnected"));
         };
@@ -329,7 +345,7 @@ class McpStarts {
         clearTimeout(timer);
         this.advance();
       };
-      const socket = await open();
+      const socket = await begin();
       socket.addEventListener("message", finish, { once: true });
       return socket;
     };
@@ -742,6 +758,10 @@ export class OpenCodeGateway {
     if (ticketedRequest && (!issued || issued.expires <= Date.now() || (target.projectId && issued.projectId !== target.projectId)))
       return unauthorized(request);
     if (issued && identity && issued.projectId !== identity.projectId) return unauthorized(request);
+    const mcp = issued?.mcp;
+    if (mcp && (!upgrade || pathname !== clientMcp || target.worktree || url.searchParams.size !== 2 || url.searchParams.get("name") !== mcp.name)) {
+      return unauthorized(request);
+    }
     const owner = issued ?? identity;
     if (owner?.worktree) {
       if (target.worktree && (target.worktree.vmId !== owner.worktree.vmId || target.worktree.name !== owner.worktree.name)) return unauthorized(request);
@@ -764,7 +784,7 @@ export class OpenCodeGateway {
       const running = vmId && (await this.fleet.runningOpenCode(vmId));
       if (vmId && running) return this.forward(request, project.id, running, target.path, seen, { authenticateVm: false });
     }
-    // OpenCode itself validates these narrowly scoped credentials. Never attach a VM password to them.
+    // Upstream tickets and handshakes are checked by OpenCode. Only local MCP tickets use a bridge-authenticated socket.
     if (!project || (!signedIn && !ticketedRequest && !handshake)) {
       seen.refusal = password ? "wrong password" : "no password";
       return unauthorized(request);
@@ -858,7 +878,7 @@ export class OpenCodeGateway {
     seen.vmId = vmId;
     if (target.worktree) this.noteUse(project.id, target.worktree.name, request, pathname);
     if (!info) folder ??= this.store.project(project.id)?.vms.find((entry) => entry.vmId === vmId)?.checkoutPath ?? null;
-    const path = folder && !info ? this.atFolder(target.path, folder) : target.path;
+    if (mcp && (server !== mcp.server || folder !== mcp.folder)) return unauthorized(request);
     // A prompt that woke the VM makes events the clients' held streams must see, so they reach OpenCode first.
     const waiting = this.waiting.get(vmId);
     if (waiting) await within(Promise.all(Array.from(waiting, (stream) => stream.attach(server))), attachWaitMs);
@@ -867,21 +887,51 @@ export class OpenCodeGateway {
       seen.refusal = "wrong password";
       return unauthorized(request);
     }
-    if (info && path === "/api/info" && !origin && !upgrade && !request.signal.aborted) {
+    if (info && target.path === "/api/info" && !origin && !upgrade && !request.signal.aborted) {
       const data = server.takeWakeInfo(started);
       if (data) {
         this.touch(vmId);
         return Response.json({ ...data, urls: [address] }, { headers: { "cache-control": "no-store" } });
       }
     }
+    // Stock MCP accepts Basic on the socket. For a ready project's default checkout, issue the one-use
+    // browser credential here. OpenCode still handles explicit locations, other query shapes and browser origins.
+    if (
+      pathname === clientMcp + "/token" &&
+      request.method === "POST" &&
+      identity &&
+      explicit &&
+      !origin &&
+      !target.worktree &&
+      folder &&
+      request.headers.has("authorization") &&
+      request.headers.get("x-opencode-ticket") === "1" &&
+      !request.body &&
+      url.searchParams.size === 1
+    ) {
+      const name = url.searchParams.get("name");
+      if (name && /^[a-zA-Z0-9_-]{1,128}$/.test(name) && this.fleet.readyOpenCode(vmId) === server) {
+        this.touch(vmId);
+        const key = randomBytes(32).toString("base64url");
+        const expires = Math.min(sessionExpires, Date.now() + 60_000);
+        this.saveTicket(key, { projectId: project.id, worktree: null, vmId, expires, sessionExpires, grant, mcp: { name, folder, server } });
+        return Response.json({ location: { directory: folder }, data: { ticket: key, expires_in: 60 } }, { headers: { "cache-control": "no-store" } });
+      }
+    }
+    // Never forward a bridge ticket or use client-supplied fields to build its authenticated upstream URL.
+    const endpoint = mcp ? clientMcp + "?name=" + mcp.name : target.path;
+    const path = folder && !info ? this.atFolder(endpoint, folder) : endpoint;
     if (upgrade) {
+      // The relay lives for the lifetime of the socket. Do not capture the HTTP upgrade request.
+      const browser = pathname === browserTunnel ? request.headers : undefined;
+      const authenticateVm = !!mcp || (!ticketedRequest && !handshake);
       const open = () =>
-        server.socket(path, pathname === browserTunnel ? request.headers : undefined, !ticketedRequest && !handshake).catch((error: unknown) => {
+        server.socket(path, browser, authenticateVm).catch((error: unknown) => {
           if (error instanceof OpenCodeUnreachable && !handshake && !ticketedRequest) this.fleet.forgetOpenCode(vmId, server);
           throw error;
         });
       let starts: McpStarts | undefined;
-      if (pathname === "/api/experimental/client-mcp") {
+      if (pathname === clientMcp) {
         starts = this.mcpStarts.get(server);
         if (!starts) {
           starts = new McpStarts();
@@ -944,6 +994,12 @@ export class OpenCodeGateway {
     const now = Date.now();
     const expires = Math.min(sessionExpires, data?.expires ?? now + (data?.expires_in ?? 0) * 1000);
     if (!key || !(expires > now) || grant !== this.store.openCodeGrant(projectId)) return reply;
+    this.saveTicket(key, { projectId, worktree, vmId, expires, sessionExpires, grant });
+    return reply;
+  }
+
+  private saveTicket(key: string, ticket: Ticket) {
+    const now = Date.now();
     // Checking every outstanding ticket on every handshake makes a burst of upgrades quadratic.
     if (now >= this.nextTicketExpiry) {
       this.nextTicketExpiry = Infinity;
@@ -952,9 +1008,8 @@ export class OpenCodeGateway {
         else this.nextTicketExpiry = Math.min(this.nextTicketExpiry, entry.expires);
       }
     }
-    this.nextTicketExpiry = Math.min(this.nextTicketExpiry, expires);
-    this.tickets.set(key, { projectId, worktree, vmId, expires, sessionExpires, grant });
-    return reply;
+    this.nextTicketExpiry = Math.min(this.nextTicketExpiry, ticket.expires);
+    this.tickets.set(key, ticket);
   }
 
   // A held connection outlives the upstream subscription. Translate only the ID for this project and VM.

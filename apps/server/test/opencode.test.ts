@@ -1137,6 +1137,67 @@ describe("OpenCode gateway", () => {
     expect(asked).toHaveLength(1);
   });
 
+  test("a checkout MCP ticket is single-use and cannot authorize another name, location, project or protocol", async () => {
+    const { gateway, store, fleet } = setup();
+    store.setCheckout("p1", "vm1", "/workspace/app");
+    const running = await fleet.opencode("vm1");
+    fleet.readyOpenCode = () => running;
+    const path = "/api/experimental/client-mcp";
+    const headers = { authorization: basic(projectPassword), "x-opencode-ticket": "1" };
+    const issue = async () => {
+      const reply = await send(gateway, path + "/token?name=editor", { method: "POST", headers });
+      const body = (await reply.json()) as { location: { directory: string }; data: { ticket: string; expires_in: number } };
+      expect(body.location.directory).toBe("/workspace/app");
+      expect(body.data.expires_in).toBe(60);
+      return body.data.ticket;
+    };
+    const upgrade = (url: string) =>
+      gateway.fetch(new Request("http://bridge.test" + url, { headers: { upgrade: "websocket" } }), (_, viewer) => {
+        viewer.opened({ send() {}, close() {} });
+        return undefined;
+      });
+    const socket = spyOn(running, "socket").mockRejectedValue(new Error("No real connection"));
+    const ticket = await issue();
+    const query = "?name=editor&ticket=" + ticket;
+    for (const invalid of [
+      path + query.replace("editor", "other"),
+      path + query + "&location[directory]=/other",
+      "/opencode/p2" + path + query,
+      "/api/pty/1/connect" + query,
+    ]) {
+      expect((await upgrade(invalid))?.status).toBe(401);
+    }
+    expect(socket).not.toHaveBeenCalled();
+    expect(await upgrade(path + query)).toBeUndefined();
+    expect(socket).toHaveBeenCalledWith(path + "?name=editor&location%5Bdirectory%5D=%2Fworkspace%2Fapp", undefined, true);
+    expect((await upgrade(path + query))?.status).toBe(401);
+    const moved = await issue();
+    store.setCheckout("p1", "vm1", "/workspace/moved");
+    expect((await upgrade(path + "?name=editor&ticket=" + moved))?.status).toBe(401);
+    store.setCheckout("p1", "vm1", "/workspace/app");
+    const old = await issue();
+    store.setOpenCodePassword("p1", "rotated");
+    expect((await upgrade(path + "?name=editor&ticket=" + old))?.status).toBe(401);
+    expect(socket).toHaveBeenCalledTimes(1);
+    expect(asked).toHaveLength(0);
+  });
+
+  test("MCP requests outside the default checkout ticket flow keep OpenCode's validation", async () => {
+    const { gateway, store, fleet } = setup();
+    store.setCheckout("p1", "vm1", "/workspace/app");
+    const running = await fleet.opencode("vm1");
+    fleet.readyOpenCode = () => running;
+    const path = "/api/experimental/client-mcp/token";
+    const headers = { authorization: basic(projectPassword), "x-opencode-ticket": "1" };
+    for (const query of ["name=a&name=b", "name=bad+name", "name=editor&location%5Bdirectory%5D=%2Fother"]) {
+      await send(gateway, path + "?" + query, { method: "POST", headers });
+    }
+    await send(gateway, path + "?name=editor", { method: "POST", headers: { authorization: basic(projectPassword) } });
+    await send(gateway, path + "?name=editor", { method: "POST", headers: { ...headers, origin: "http://bridge.test" } });
+    expect(asked).toHaveLength(5);
+    expect(new URL(asked[2]!.path, "http://vm").searchParams.get("location[directory]")).toBe("/other");
+  });
+
   test("an MCP burst bounds unfinished handshakes, admits the next on initialize and drops disconnected waiters", async () => {
     const { gateway, store, fleet } = setup();
     store.setCheckout("p1", "vm1", "/workspace/app");
@@ -1160,19 +1221,24 @@ describe("OpenCode gateway", () => {
     };
     const path = "/api/experimental/client-mcp";
     try {
-      for (let i = 0; i < 67; i++) await connect(path + "?name=test" + i);
-      expect(sockets).toHaveLength(64);
+      for (let i = 0; i < 43; i++) await connect(path + "?name=test" + i);
+      expect(sockets).toHaveLength(40);
       await connect("/api/socket");
-      expect(sockets).toHaveLength(65);
-      viewers[64]!.closed();
+      expect(sockets).toHaveLength(41);
+      viewers[40]!.closed();
       sockets[0]!.dispatchEvent(new MessageEvent("message", { data: "initialize" }));
       sockets[0]!.dispatchEvent(new MessageEvent("message", { data: "tools/list" }));
       await Bun.sleep(0);
-      expect(sockets).toHaveLength(66);
-      expect(opened.at(-1)).toBe("test65");
+      expect(sockets).toHaveLength(42);
+      expect(opened.at(-1)).toBe("test41");
+      // A fixed 64-start gate made large bursts wait for many rounds of initialize.
+      for (let i = 43; i < 264; i++) await connect(path + "?name=test" + i);
+      const inFlight = sockets.length;
+      expect(inFlight).toBeGreaterThan(65);
+      expect(inFlight).toBeLessThan(100);
       gateway.disconnect("p1");
       await Bun.sleep(0);
-      expect(sockets).toHaveLength(66);
+      expect(sockets).toHaveLength(inFlight);
     } finally {
       gateway.disconnect("p1");
     }

@@ -57,18 +57,23 @@ export function previewRelay(open: () => Promise<WebSocket | null>, ended: () =>
           if (!opened) return end(goneCode, "tab closed");
           if (done) return opened.close();
           vm = opened;
-          // Listeners, not onmessage and onclose, which Workers' WebSocket lacks.
-          opened.addEventListener("message", (event: MessageEvent<unknown>) => {
+          const receive = (event: MessageEvent<unknown>) => {
+            if (typeof event.data === "string" && client?.sendText) {
+              client.sendText(event.data);
+              return;
+            }
             const data = payload(event.data);
-            if (typeof data === "string" && client?.sendText) client.sendText(data);
-            else if (data !== null) client?.send(data);
-          });
+            if (data !== null) client?.send(data);
+          };
+          // Bun delivers messages directly to the handler. Worker sockets expose only event listeners.
+          if (typeof Bun !== "undefined") opened.onmessage = receive;
+          else opened.addEventListener("message", receive);
           opened.addEventListener("close", (event: CloseEvent) => end(sendable(event.code) ? event.code : 1011, event.reason));
           opened.addEventListener("error", () => end(1011, "Ended"));
           // Only messages received during the handshake need the bounded queue.
           viewer.received = (data) => {
-            input?.();
             opened.send(data);
+            input?.();
           };
           for (const data of early) opened.send(data);
           early.length = 0;
