@@ -2,23 +2,36 @@
 
 This reference covers the methods and routes an unmodified T3 Code client can use through VM Bridge.
 
-Checked against T3 Code `v0.1.17-nightly.20261212.6120`, commit `5637ac704f4a`. Its orchestration protocol is version 2, the one VM Bridge's `/ws` accepts. The scores describe [VM Bridge 1.1.33](https://github.com/vkpdeveloper/vmbridge/tree/17093a8). They exclude changes in open pull requests.
+Checked against T3 Code `v0.1.17-nightly.20261212.6120`, commit `5637ac704f4a`. Its orchestration protocol is version 2, the one VM Bridge's `/ws` accepts. The scores describe [VM Bridge 1.1.33](https://github.com/vkpdeveloper/vmbridge/tree/17093a8) with the following six changes applied together. These results describe the tested combination, ahead of a release.
+
+- [#190](https://github.com/vkpdeveloper/vmbridge/pull/190) searches saved conversations.
+- [#192](https://github.com/vkpdeveloper/vmbridge/pull/192) provides terminals and the permission required by preview tunnels.
+- [#193](https://github.com/vkpdeveloper/vmbridge/pull/193) routes thread and pull request actions, handles cancellation and reports capabilities.
+- [#194](https://github.com/vkpdeveloper/vmbridge/pull/194) routes MCP apps, tool discovery and inline images.
+- [#195](https://github.com/vkpdeveloper/vmbridge/pull/195) supports no-project threads, scratch projects and workspace management.
+- [#196](https://github.com/vkpdeveloper/vmbridge/pull/196) discovers local servers and relays preview tunnels.
+
+On the released 1.1.33 baseline, 51 of 274 RPC methods were compatible, 65 partial and 158 unsupported. Of 100 HTTP and media routes, 13 were compatible, 3 partial and 84 unsupported.
 
 ## Totals
 
 <!-- t3-compat:totals:start -->
 | Surface | Compatible | Partial | Unsupported | Total |
 | --- | --- | --- | --- | --- |
-| RPC methods | 51 | 65 | 158 | 274 |
-| HTTP and media routes | 13 | 3 | 84 | 100 |
+| RPC methods | 80 | 65 | 129 | 274 |
+| HTTP and media routes | 13 | 5 | 82 | 100 |
 
-- RPC methods: 51 of 274 compatible (19%), 116 of 274 at least partly (42%).
-- HTTP and media routes: 13 of 100 compatible (13%), 16 of 100 at least partly (16%).
+- RPC methods: 80 of 274 compatible (29%), 145 of 274 at least partly (53%).
+- HTTP and media routes: 13 of 100 compatible (13%), 18 of 100 at least partly (18%).
 <!-- t3-compat:totals:end -->
 
 The first percentage counts compatible methods or routes. The second includes partial support. Every entry has the same weight, so the score does not measure how much of a typical session works.
 
-These ratings describe how the gateway handles a request. The client may hide a feature when a capability flag is missing. For example, the gateway can forward PR checks even though this version does not advertise `pullRequestChecks`. The checker verifies names and totals. It does not run each method or assign its rating.
+These ratings describe how the gateway handles a request. The client may hide a feature when a capability flag is missing. Live command output and PR checks require support from every reporting VM. Force stop, side chats and fresh context are checked again on the target VM. The checker verifies names and totals. It does not run each method or assign its rating.
+
+## Verification
+
+The combined checkout passed typecheck, 811 tests with one provider test skipped, and the local Cloudflare Workers checks. Two isolated upstream nightly servers verified merged thread metadata, ordinary stop, opening and closing a terminal, tool discovery, image persistence and scratch ownership through the gateway. A media ticket opened a tunnel to a discovered local service through the nightly server. These tests used a local fleet fixture. They did not exercise paid cloud instances or every method listed here.
 
 ## Reading the tables
 
@@ -34,7 +47,7 @@ Terms the notes use:
 - **Awake only**: forwarded to the VM that owns it, but while that VM sleeps it fails with "This VM is asleep. Sending a message wakes it."
 - **Refused**: fails with "VM Bridge does not support '&lt;method&gt;'."
 - **Saved copy**: what VM Bridge stored from the VM, used while it sleeps.
-- **Unroutable**: VM Bridge picks the VM from `threadId`, `parentThreadId`, `sourceThreadId`, `projectId`, `runId` or a path field such as `cwd`. Lists such as `threadIds` or `projectIds` are not used. A request with none of these fails with "VM Bridge cannot tell which VM this request is for."
+- **Unroutable**: VM Bridge picks the VM from `threadId`, `parentThreadId`, `sourceThreadId`, `projectId`, `runId` or a path field such as `cwd`. Some methods handle lists such as `threadIds` or `projectIds` explicitly. A request with none of these fails with "VM Bridge cannot tell which VM this request is for."
 
 ### Scope
 
@@ -57,29 +70,29 @@ Forwarding a prefix is not support. VM Bridge forwards whole prefixes such as `o
 
 | Method | Status | Notes |
 | --- | --- | --- |
-| `orchestration.dispatchCommand` | Partial | Every command reaches the thread's VM, and most wake it first. Settle, snooze, pin, archive, visit, mark unread, rename-only updates, runtime, interaction and model changes, unconditional deletes, provider detaches and messages to a sleeping VM are acknowledged at once and replayed to the VM, so one the VM rejects shows as the change reverting rather than as an error. |
-| `orchestration.launchThread` | Partial | Places the thread on a VM, starting or creating one. A `root` workspace becomes a new worktree, and only projects added with Clone can launch. |
+| `orchestration.dispatchCommand` | Partial | Side chats follow their source VM. Fresh context and side chats require support there. Ordinary stop is advertised when the fleet supports it. VM Bridge can acknowledge metadata changes and messages before replaying them on wake. A later rejection can appear as a reverted change. |
+| `orchestration.launchThread` | Partial | Honors root on the primary VM. A managed repository defaults to a worktree when no strategy is supplied. Scratch threads stay on the home VM. |
 | `orchestration.subscribeShell` | Compatible | Answered by VM Bridge with every VM's projects and threads merged. Always a full snapshot; resume cursors are not used. |
 | `orchestration.subscribeThread` | Compatible | Live from the VM while it is awake, the saved copy while it sleeps. |
 | `orchestration.getThreadProjection` | Partial | Asleep: the saved copy, which ignores `fields` and `subagentId`. |
 | `orchestration.getArchivedShellSnapshot` | Compatible | Answered by VM Bridge from the merged shell. |
 | `orchestration.getThreadTitles` | Compatible | Answered by VM Bridge from the merged shell. |
-| `orchestration.searchThreads` | Partial | Searches awake VMs only. |
-| `orchestration.searchThread` | Partial | Awake only. |
-| `orchestration.searchThreadStream` | Partial | Awake only. |
+| `orchestration.searchThreads` | Partial | Merges live results with saved copies from disconnected VMs. Missing copies and differences in ranking can change the results. |
+| `orchestration.searchThread` | Partial | Uses the saved transcript while asleep. Markdown and accent matching can differ. Requires a saved copy. |
+| `orchestration.searchThreadStream` | Partial | Uses the saved transcript while asleep. Markdown and accent matching can differ. Requires a saved copy. |
 | `orchestration.getThreadFamily` | Partial | Awake only. VM Bridge does not advertise `shellThreadFamilies`, so clients do not ask. |
 | `orchestration.getWorktreeThreadIds` | Partial | Awake only. |
 | `orchestration.getOlderSettledThreads` | Unsupported | Unroutable: it names projects only in `projectIds`. VM Bridge does not advertise `shellOlderSettled`, so clients do not ask. |
-| `orchestration.getThreadLinkMetadata` | Unsupported | Unroutable: it names threads only in `threadIds`. |
+| `orchestration.getThreadLinkMetadata` | Compatible | Resolves IDs across active and archived threads on all VMs. |
 | `orchestration.getTurnDiff` | Partial | Awake only. |
 | `orchestration.getFullThreadDiff` | Partial | Awake only. |
 | `orchestration.getTurnItem` | Partial | Awake only. |
 | `orchestration.getWorkflowScript` | Partial | Awake only. |
 | `orchestration.getNativeChildWork` | Partial | Awake only. |
-| `orchestration.subscribeCommandOutput` | Partial | Awake only. |
+| `orchestration.subscribeCommandOutput` | Partial | Streams on an awake VM. A sleeping VM needs a saved copy containing the finished command. |
 | `orchestration.subscribePromptSuggestion` | Partial | Awake only. |
 | `orchestration.stopWorkflow` | Compatible | Wakes. |
-| `orchestration.forceStopThread` | Compatible | Wakes. |
+| `orchestration.forceStopThread` | Compatible | Wakes the owner and checks that it supports force stop. |
 
 ### Server
 
@@ -139,13 +152,13 @@ Forwarding a prefix is not support. VM Bridge forwards whole prefixes such as `o
 | `subscribeVcsBranch` | Compatible | |
 | `subscribeVcsStatus` | Partial | Asleep: a stand-in with no working tree changes and no remote. |
 | `subscribeProjectClones` | Compatible | VM Bridge's clone flow. |
-| `subscribeDiscoveredLocalServers` | Unsupported | Always an empty list. |
+| `subscribeDiscoveredLocalServers` | Partial | Merges live lists from awake VMs. Colliding ports are mapped to stable public ports. Configured URLs go to each VM unchanged. |
 | `subscribeAuthAccess` | Unsupported | Refused. |
 | `subscribeDeviceState` | Unsupported | Refused. |
 | `subscribeHtmlPreviewTheme` | Unsupported | Refused. |
 | `subscribeResourceTelemetry` | Unsupported | Refused. |
 | `subscribeServerLifecycle` | Unsupported | Refused. |
-| `subscribeTerminalMetadata` | Unsupported | Refused. |
+| `subscribeTerminalMetadata` | Compatible | Combines terminal lists from awake VMs and updates them as VMs sleep and reconnect. |
 
 ### Projects and clones
 
@@ -157,10 +170,10 @@ Forwarding a prefix is not support. VM Bridge forwards whole prefixes such as `o
 | `projects.searchContents` | Partial | Awake only. |
 | `projects.searchEntries` | Partial | Asleep: searched in the file list the VM saved as it went to sleep, or in GitHub's tree for the branch, and the VM starts waking. Fails when neither is available. |
 | `projects.writeFile` | Compatible | Wakes. |
-| `projects.mutate` | Partial | `project.create` is unroutable. Updates and deletes go to the project's primary VM only; VM Bridge keeps listing the project and other VMs keep their copy. |
+| `projects.mutate` | Partial | Shared repository settings follow the primary VM. Removal reaches all owners. A managed checkout cannot change folders and a new project needs a routable location. |
 | `projects.createFromThread` | Compatible | Wakes the thread's VM. |
-| `projects.createNew` | Unsupported | Refused: repositories are added with Clone. |
-| `projects.ensureScratch` | Unsupported | Refused: repositories are added with Clone. |
+| `projects.createNew` | Compatible | Creates the project on the same VM used for scratch threads. Wakes it if needed. |
+| `projects.ensureScratch` | Compatible | Creates or finds the scratch project on the oldest configured VM, waking it if needed. |
 | `projectClone.start` | Partial | VM Bridge's own clone flow. `destinationPath`, `subdirectory` and `protocol` are not used; projects live at `/projects/<id>/<name>`. |
 | `projectClone.retry` | Compatible | |
 | `projectClone.cancel` | Unsupported | Always answers `{ applied: false }`. |
@@ -177,7 +190,7 @@ Forwarding a prefix is not support. VM Bridge forwards whole prefixes such as `o
 | `vcs.refreshBranch` | Compatible | Asleep: `null`. |
 | `vcs.refreshStatus` | Partial | Asleep: the same stand-in as `subscribeVcsStatus`. |
 | `vcs.listRefs` | Partial | Merges branches from every VM with the project. Asleep: branches come from the remote, so local-only branches are missing. |
-| `vcs.init` | Partial | Awake only. |
+| `vcs.init` | Compatible | Wakes the VM for the target path. |
 | `worktreeSetup.cancel` | Partial | Cancels setup on an awake VM. VM Bridge's own placement and VM start cannot be cancelled and answer `{ cancelled: false }`. |
 | `git.preparePullRequestThread` | Compatible | Wakes. |
 | `git.runStackedAction` | Compatible | Wakes. |
@@ -207,11 +220,11 @@ Forwarding a prefix is not support. VM Bridge forwards whole prefixes such as `o
 | Method | Status | Notes |
 | --- | --- | --- |
 | `pullRequests.list` | Partial | Merged across awake VMs; projects on sleeping VMs are listed as errors. |
-| `pullRequests.listStats` | Partial | Awake only, and every pull request asked about must be on one VM. |
-| `pullRequests.filterOptions` | Partial | Routes only with a single `projectId`; `projectIds` alone is unroutable. |
+| `pullRequests.listStats` | Partial | Merges the results from awake owners. Skips sleeping VMs. |
+| `pullRequests.filterOptions` | Partial | Merges and deduplicates options. Marks the result truncated when some projects cannot be read. |
 | `pullRequests.invalidate` | Compatible | Clears the awake VMs' caches; a sleeping VM reads the host again when it wakes. |
 | `pullRequests.subscribeRefreshes` | Compatible | Merged from every VM. |
-| `pullRequests.subscribeLinkedThreadRefreshes` | Compatible | Merged from every VM. |
+| `pullRequests.subscribeLinkedThreadRefreshes` | Compatible | Merges signals from live VMs and changes to links in the saved thread list. |
 | `pullRequests.detail` | Compatible | Wakes. |
 | `pullRequests.activity` | Compatible | Wakes. |
 | `pullRequests.checks` | Compatible | Wakes. |
@@ -223,24 +236,24 @@ Forwarding a prefix is not support. VM Bridge forwards whole prefixes such as `o
 | `pullRequests.summary` | Partial | Awake only. |
 | `pullRequests.routing` | Partial | Awake only. |
 | `pullRequests.stack` | Partial | Awake only. |
-| `pullRequests.linkedThreads` | Partial | Awake only. |
+| `pullRequests.linkedThreads` | Partial | Uses live results for awake VMs and matches cached links by host, repository and number while asleep. Repository spelling can affect matches. |
 | `pullRequests.preview` | Partial | Awake only. |
-| `pullRequests.generateReviewGuide` | Partial | Awake only. |
+| `pullRequests.generateReviewGuide` | Compatible | Wakes the owning VM and keeps it awake until T3 replies. |
 | `pullRequests.reviewerCandidates` | Partial | Awake only. |
 | `pullRequests.labelCandidates` | Partial | Awake only. |
-| `pullRequests.runAction` | Partial | Awake only: VM Bridge does not treat it as a change, so it does not wake the VM. |
-| `pullRequests.update` | Partial | Awake only, as `runAction`. |
-| `pullRequests.comment` | Partial | Awake only, as `runAction`. |
-| `pullRequests.updateComment` | Partial | Awake only, as `runAction`. |
-| `pullRequests.submitReview` | Partial | Awake only, as `runAction`. |
-| `pullRequests.replyToThread` | Partial | Awake only, as `runAction`. |
-| `pullRequests.setThreadResolution` | Partial | Awake only, as `runAction`. |
-| `pullRequests.setReaction` | Partial | Awake only, as `runAction`. |
-| `pullRequests.setFilesViewed` | Partial | Awake only, as `runAction`. |
-| `pullRequests.requestReviewers` | Partial | Awake only, as `runAction`. |
-| `pullRequests.setLabels` | Partial | Awake only, as `runAction`. |
-| `pullRequests.reportState` | Partial | Awake only, as `runAction`. |
-| `pullRequests.routingIdentity` | Unsupported | Unroutable: it names only a host. |
+| `pullRequests.runAction` | Compatible | Wakes the owning VM and keeps it awake until T3 replies. |
+| `pullRequests.update` | Compatible | Wakes the owning VM and keeps it awake until T3 replies. |
+| `pullRequests.comment` | Compatible | Wakes the owning VM and keeps it awake until T3 replies. |
+| `pullRequests.updateComment` | Compatible | Wakes the owning VM and keeps it awake until T3 replies. |
+| `pullRequests.submitReview` | Compatible | Wakes the owning VM and keeps it awake until T3 replies. |
+| `pullRequests.replyToThread` | Compatible | Wakes the owning VM and keeps it awake until T3 replies. |
+| `pullRequests.setThreadResolution` | Compatible | Wakes the owning VM and keeps it awake until T3 replies. |
+| `pullRequests.setReaction` | Compatible | Wakes the owning VM and keeps it awake until T3 replies. |
+| `pullRequests.setFilesViewed` | Compatible | Wakes the owning VM and keeps it awake until T3 replies. |
+| `pullRequests.requestReviewers` | Compatible | Wakes the owning VM and keeps it awake until T3 replies. |
+| `pullRequests.setLabels` | Compatible | Wakes the owning VM and keeps it awake until T3 replies. |
+| `pullRequests.reportState` | Partial | Broadcasts to awake VMs. Others read the host when they wake. |
+| `pullRequests.routingIdentity` | Partial | Uses the first awake VM that answers for the host. Fails if none can answer. |
 
 ### Preview
 
@@ -248,13 +261,13 @@ Forwarding a prefix is not support. VM Bridge forwards whole prefixes such as `o
 | --- | --- | --- |
 | `preview.list` | Compatible | Asleep: no tabs. |
 | `preview.close` | Compatible | Asleep: no tabs to close. |
-| `preview.open` | Partial | Awake only. |
+| `preview.open` | Partial | Requires an awake owner. A server-rendered tab resolves mapped ports only on its own VM. |
 | `preview.resize` | Partial | Awake only. |
 | `preview.adjust` | Partial | Awake only. |
 | `preview.reportProfiles` | Unsupported | Dropped: tabs on a VM use the VM's browser, not the client's profiles. |
 | `preview.clearProfile` | Unsupported | Refused. |
-| `preview.reportStatus` | Unsupported | Refused. |
-| `preview.stopLocalServer` | Unsupported | Refused. |
+| `preview.reportStatus` | Partial | Forwards to the thread owner while awake. Otherwise acknowledges without forwarding. |
+| `preview.stopLocalServer` | Compatible | Requires `terminal:operate`. Stops only the process matching both the mapped port and the reported PID on the owning VM. |
 
 ### Attachments, requests and schedules
 
@@ -263,7 +276,7 @@ Forwarding a prefix is not support. VM Bridge forwards whole prefixes such as `o
 | `attachments.createUploadUrl` | Compatible | VM Bridge takes the upload and hands it to the VM with the message that sends it. |
 | `attachments.delete` | Compatible | |
 | `assets.createUrl` | Partial | Asleep: only uploads VM Bridge still holds, thread images it kept and project icons. |
-| `assets.persistChatAttachments` | Unsupported | Refused. |
+| `assets.persistChatAttachments` | Compatible | Persists inline images on the owner or holds them under native IDs for up to 24 hours until a message assigns them to a VM. |
 | `secrets.answerRequest` | Compatible | A sleeping VM's run has ended, so it answers `agent_stopped`, as T3 does. |
 | `agentFeedback.answerRequest` | Compatible | Wakes. |
 | `scheduledTasks.subscribe` | Compatible | Every VM's schedules, merged. |
@@ -275,9 +288,46 @@ Forwarding a prefix is not support. VM Bridge forwards whole prefixes such as `o
 | `scheduledTasks.listWebhookDeliveries` | Unsupported | Refused. |
 | `scheduledTasks.getWebhookDelivery` | Unsupported | Refused. |
 
+### Terminals
+
+| Method | Status | Notes |
+| --- | --- | --- |
+| `terminal.open` | Compatible | Wakes the owner. A draft uses its working directory. Its terminal stays there if the thread moves. |
+| `terminal.attach` | Compatible | First attach wakes the owner. A resumed stream waits for reconnection and uses its last output position. |
+| `terminal.observe` | Compatible | Waits across disconnects. Ends on VM removal. |
+| `terminal.write` | Partial | Requires a connection. Offline writes start a wake and fail immediately so keystrokes are never replayed. |
+| `terminal.resize` | Partial | Requires a connection. With several viewers, the most recent resize wins. |
+| `terminal.clear` | Partial | Requires a connection. |
+| `terminal.close` | Compatible | Wakes the owner. |
+
+### Workspaces
+
+| Method | Status | Notes |
+| --- | --- | --- |
+| `threads.moveWorkspace` | Partial | Wakes the thread owner. Rejects moves to another VM. |
+| `workspace.listFolders` | Partial | Reads folders and paths from the owning VM while connected. |
+| `workspace.scanFolders` | Partial | Reads folders and paths from the owning VM while connected. |
+| `workspace.taskFolder` | Partial | Reads folders and paths from the owning VM while connected. |
+| `workspace.addTaskFolderRepository` | Compatible | Wakes the owner and translates workspace paths. |
+| `workspace.layoutCommands` | Partial | Reads folders and paths from the owning VM while connected. |
+| `workspace.approveLayoutCommands` | Compatible | Wakes the owner and translates workspace paths. |
+
+### MCP apps and tools
+
+| Method | Status | Notes |
+| --- | --- | --- |
+| `mcpApps.callTool` | Compatible | Uses the live agent session on the thread owner. Returns session-stopped when that VM is asleep. |
+| `mcpApps.toolInfo` | Compatible | Uses the live agent session on the thread owner. Returns session-stopped when that VM is asleep. |
+| `mcpApps.readResource` | Compatible | Uses the live agent session on the thread owner. Returns session-stopped when that VM is asleep. |
+| `mcpApps.updateModelContext` | Compatible | Wakes the thread owner. The conversation must be on the same VM. |
+| `tools.list` | Partial | Needs an existing thread or a project with a connected VM. |
+| `tools.agentMcpServers` | Partial | Combines the servers reported by connected VMs only. |
+| `mcpGateway.servers` | Unsupported | Returns a disabled or empty response. VM Bridge has no shared MCP gateway. |
+| `mcpGateway.serverIcons` | Unsupported | Returns a disabled or empty response. VM Bridge has no shared MCP gateway. |
+
 ### Refused
 
-VM Bridge refuses these whole families. Terminals, devices, agent sign-in and installs, workflows and the rest run against one machine's T3 server, and VM Bridge has no way to route or merge them.
+The gateway refuses the methods below, including linked environments, device management and workflow automation.
 
 | Method | Status | Notes |
 | --- | --- | --- |
@@ -310,12 +360,6 @@ VM Bridge refuses these whole families. Terminals, devices, agent sign-in and in
 | `issueTrackers.list` | Unsupported | Refused. |
 | `issueTrackers.connect` | Unsupported | Refused. |
 | `issueTrackers.bindProject` | Unsupported | Refused. |
-| `mcpApps.callTool` | Unsupported | Refused. |
-| `mcpApps.toolInfo` | Unsupported | Refused. |
-| `mcpApps.readResource` | Unsupported | Refused. |
-| `mcpApps.updateModelContext` | Unsupported | Refused. |
-| `mcpGateway.servers` | Unsupported | Refused. |
-| `mcpGateway.serverIcons` | Unsupported | Refused. |
 | `mcpGateway.signIn.start` | Unsupported | Refused. |
 | `mcpGateway.signIn.complete` | Unsupported | Refused. |
 | `mcpGateway.signOut` | Unsupported | Refused. |
@@ -348,20 +392,10 @@ VM Bridge refuses these whole families. Terminals, devices, agent sign-in and in
 | `provider.mcpSignIn.start` | Unsupported | Refused. |
 | `provider.mcpSignIn.complete` | Unsupported | Refused. |
 | `shell.openInEditor` | Unsupported | Refused. |
-| `terminal.open` | Unsupported | Refused. |
-| `terminal.attach` | Unsupported | Refused. |
-| `terminal.observe` | Unsupported | Refused. |
-| `terminal.write` | Unsupported | Refused. |
-| `terminal.resize` | Unsupported | Refused. |
-| `terminal.clear` | Unsupported | Refused. |
-| `terminal.close` | Unsupported | Refused. |
 | `threadHandoff.options` | Unsupported | Refused. |
 | `threadHandoff.start` | Unsupported | Refused. |
 | `threadHandoff.cancel` | Unsupported | Refused. |
 | `threadHandoff.adopt` | Unsupported | Refused. |
-| `threads.moveWorkspace` | Unsupported | Refused. |
-| `tools.list` | Unsupported | Refused. |
-| `tools.agentMcpServers` | Unsupported | Refused. |
 | `workflows.subscribe` | Unsupported | Refused. |
 | `workflows.counts` | Unsupported | Refused. |
 | `workflows.get` | Unsupported | Refused. |
@@ -372,12 +406,6 @@ VM Bridge refuses these whole families. Terminals, devices, agent sign-in and in
 | `workflows.getDefinition` | Unsupported | Refused. |
 | `workflows.saveDefinition` | Unsupported | Refused. |
 | `workflows.deleteDefinition` | Unsupported | Refused. |
-| `workspace.listFolders` | Unsupported | Refused. |
-| `workspace.scanFolders` | Unsupported | Refused. |
-| `workspace.taskFolder` | Unsupported | Refused. |
-| `workspace.addTaskFolderRepository` | Unsupported | Refused. |
-| `workspace.layoutCommands` | Unsupported | Refused. |
-| `workspace.approveLayoutCommands` | Unsupported | Refused. |
 
 ## HTTP and media routes
 
@@ -399,10 +427,12 @@ Unrecognized routes handled by the T3 gateway return 404 (`unsupported_bridge_ro
 | `GET /api/orchestration/threads/:threadId/bounded` | Compatible | The saved copy while the VM sleeps. |
 | `GET /api/orchestration/threads/:threadId/history` | Compatible | The saved copy while the VM sleeps. |
 | `GET /api/projects` | Compatible | The merged project list. |
+| `POST /api/projects/mutate` | Partial | Uses the same routing and folder restrictions as projects.mutate. |
 | `POST /api/pull-requests/diff` | Compatible | Wakes. |
 | `POST /api/attachments/upload/*` | Compatible | VM Bridge holds the upload until a message sends it to a VM. |
 | `GET /api/assets/*` | Partial | A link to a sleeping VM's file answers 404, except uploads VM Bridge holds, thread images it kept and project icons. |
 | `GET /api/preview-stream/*` | Partial | Only a tab's stream (`/api/preview-stream/ws`) is relayed, to the VM that owns the tab's thread. |
+| `GET /api/preview/tunnel` | Partial | Requires `terminal:operate` and a media ticket. Routes only to ports currently reported by connected VMs. An unreachable listed service can produce 503. |
 
 ### Not served
 
@@ -428,7 +458,6 @@ Devices pair with VM Bridge from its own Settings, so T3's pairing and session r
 | `POST /oauth/mcp/revoke` | Unsupported | MCP sign-in. |
 | `* /mcp` | Unsupported | T3's MCP server for agents. Agents on a VM reach their own T3's. |
 | `* /mcp/up/*` | Unsupported | |
-| `POST /api/projects/mutate` | Unsupported | `projects.mutate` over `/ws` is served. |
 | `GET /api/voice/synthesis/:provider/models` | Unsupported | Voice. |
 | `POST /api/voice/synthesis/:provider/stream` | Unsupported | Voice. |
 | `POST /api/voice/synthesis/timings` | Unsupported | Voice. |
@@ -489,7 +518,6 @@ Devices pair with VM Bridge from its own Settings, so T3's pairing and session r
 | `GET /api/guest/attachment` | Unsupported | Guest shares. |
 | `GET /api/guest/media` | Unsupported | Guest shares. |
 | `* /api/device-hub/*` | Unsupported | Devices. |
-| `GET /api/preview/tunnel` | Unsupported | |
 | `POST /api/preview-stream/upload` | Unsupported | |
 | `GET /.well-known/t3/desktop-readiness` | Unsupported | |
 | `POST /api/observability/v1/traces` | Unsupported | |
