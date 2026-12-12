@@ -4,6 +4,7 @@ import { openDatabase } from "../src/bun/sqlite.ts";
 import { openSocket } from "../src/bun/socket.ts";
 import type { Fleet } from "../src/fleet.ts";
 import { isOpenCodeRequest, OpenCodeGateway, promptText } from "../src/gateway/opencode.ts";
+import { issueSession, projectHost } from "../src/gateway/opencode-auth.ts";
 import { Store } from "../src/store.ts";
 import { Traffic } from "../src/traffic.ts";
 import { OpenCodeServer } from "../src/vm/opencode.ts";
@@ -21,12 +22,18 @@ let upstreamStatus = 200;
 const vm = Bun.serve({
   port: 0,
   hostname: "127.0.0.1",
-  fetch(request) {
+  async fetch(request) {
     const url = new URL(request.url);
     asked.push({ path: url.pathname + url.search, headers: request.headers });
+    if (url.pathname === "/api/experimental/machine/file/ticket") {
+      return Response.json({ data: { url: "/api/experimental/machine/file/read?ticket=file-ticket", expires: Date.now() + 60_000 } });
+    }
+    if (url.pathname === "/api/experimental/space/subscribe" || (request.method === "POST" && url.pathname === "/api/session")) {
+      return Response.json(await request.json());
+    }
     if (url.pathname === "/api/event") {
       // Two of OpenCode's events, the first split across chunks. With `hold`, the stream stays open after them.
-      const chunks = ['data: {"id":"evt_1","type":"server.', 'connected","data":{}}\n\n', 'data: {"id":"evt_2","type":"x","data":{}}\n\n'];
+      const chunks = ['data: {"id":"evt_1","type":"server.', 'connected","data":{"stream":"actual-stream"}}\n\n', 'data: {"id":"evt_2","type":"x","data":{}}\n\n'];
       return new Response(
         new ReadableStream({
           async pull(controller) {
@@ -47,7 +54,7 @@ afterAll(() => vm.stop(true));
 const preview = (port: number) => ({ url: `http://127.0.0.1:${port}/?preview_token=${previewToken}`, headers: { "x-preview": previewHeader } });
 
 /** `startMs` is how long starting OpenCode takes, as after a wake. A started server is kept until it is forgotten, as Fleet keeps it. */
-function setup({ awake = true, wakeMs = 0, wakeWaitMs = 1_000, port = vm.port, startMs = 0 } = {}) {
+function setup({ awake = true, wakeMs = 0, wakeWaitMs = 1_000, port = vm.port, startMs = 0, domain = "" } = {}) {
   const db = openDatabase(":memory:");
   const store = new Store(db, testEncryption);
   store.insertVm({ id: "vm1", provider: "kubi", name: "vm1", size: "medium", state: awake ? "ready" : "sleeping", createdAt: 0 });
@@ -76,6 +83,7 @@ function setup({ awake = true, wakeMs = 0, wakeWaitMs = 1_000, port = vm.port, s
       up = true;
     },
     opencode: () => (kept ??= start()),
+    runningOpenCode: () => kept ?? null,
     // What git on the VM says of the worktree, when the VM is awake.
     worktreeState: async (_vmId: string, _projectId: string, _name: string, base: string | null) =>
       up ? { branch: calls.branch, sync: { base: base ?? "main", ahead: 2, behind: 1 }, ports: [5173] } : null,
@@ -99,8 +107,8 @@ function setup({ awake = true, wakeMs = 0, wakeWaitMs = 1_000, port = vm.port, s
     if (branch !== "fix/login") return null;
     return { number: 7, url: `https://github.com/${repository}/pull/7`, state: "open" as const, checks: "failing" as const, review: "approved" as const };
   };
-  const gateway = new OpenCodeGateway(store, fleet, new Traffic(db), () => true, pullRequest, wakeWaitMs);
-  return { gateway, calls, store, pullRequests };
+  const gateway = new OpenCodeGateway(store, fleet, new Traffic(db), pullRequest, domain, wakeWaitMs);
+  return { gateway, calls, store, pullRequests, fleet };
 }
 
 const basic = (password: string) => `Basic ${btoa(`opencode:${password}`)}`;
@@ -187,8 +195,7 @@ describe("OpenCode gateway", () => {
   });
 
   test("a status request naming the VM state the sidebar shows answers as soon as that state changes", async () => {
-    const { gateway, store } = setup({ awake: false });
-    const fleet = (gateway as unknown as { fleet: EventEmitter }).fleet;
+    const { gateway, store, fleet } = setup({ awake: false });
     const ask = (shown: string) =>
       send(gateway, `/opencode/p1/w/vm1/ab12cd34/vmbridge/status?vm=${shown}`, { headers: { authorization: basic(projectPassword) } }).then(
         async (response) => ((await response.json()) as { vm: string }).vm,
@@ -210,7 +217,7 @@ describe("OpenCode gateway", () => {
   test("relays a dev server's port with the preview's credentials, passing its own cookies both ways", async () => {
     const { gateway } = setup();
     const response = await send(gateway, `/opencode/p1/w/vm1/ab12cd34/vmbridge/port/5173/src/main.ts?v=1&auth_token=${btoa(`opencode:${projectPassword}`)}`, {
-      headers: { authorization: "Bearer app-token", cookie: "theme=dark" },
+      headers: { authorization: "Bearer app-token", cookie: "theme=dark; vmb_opencode=session; vmbridge_session=dashboard" },
     });
     expect(response.status).toBe(200);
     expect(response.headers.get("set-cookie")).toBe(`session=${vmPassword}`);
@@ -253,14 +260,14 @@ describe("OpenCode gateway", () => {
     expect(asked).toEqual([]);
   });
 
-  test("a pairing code trades once for the project's password, at that project's address only", async () => {
+  test("a pairing code trades once for a session, at that project's address only", async () => {
     const { gateway } = setup();
     const { code } = gateway.pairingCode("p1");
     expect(code).toMatch(/^[A-Za-z0-9_-]+$/);
     expect((await send(gateway, `/opencode/p2/auth/connect/${code}`)).status).toBe(401);
-    const response = await send(gateway, `/opencode/p1/auth/connect/${code}`, { headers: { origin: "https://app.opencode.test" } });
-    expect(response.headers.get("access-control-allow-origin")).toBe("https://app.opencode.test");
-    expect(await response.json()).toEqual({ token: projectPassword });
+    const response = await send(gateway, `/opencode/p1/auth/connect/${code}`, { headers: { origin: "https://app.opencode.ai" } });
+    expect(response.headers.get("access-control-allow-origin")).toBe("https://app.opencode.ai");
+    expect(await response.json()).toMatchObject({ token: expect.stringMatching(/^vmb1[.]/) });
     // OpenCode's clients read a 401 as an expired link.
     expect((await send(gateway, `/opencode/p1/auth/connect/${code}`)).status).toBe(401);
     expect((await send(gateway, "/opencode/p1/auth/connect/made-up")).status).toBe(401);
@@ -272,7 +279,7 @@ describe("OpenCode gateway", () => {
     expect(isOpenCodeRequest(new Request("http://bridge.test/auth/connect/abc"))).toBe(true);
     const { code } = gateway.pairingCode("p1");
     const { token } = (await (await send(gateway, `/auth/connect/${code}`)).json()) as { token: string };
-    expect(token).toBe(projectPassword);
+    expect(token).not.toBe(projectPassword);
     expect((await send(gateway, `/auth/connect/${code}`)).status).toBe(401);
     const response = await send(gateway, "/api/info", { headers: { authorization: basic(token) } });
     expect(response.status).toBe(200);
@@ -417,9 +424,8 @@ describe("OpenCode gateway", () => {
   });
 
   test("an event stream stays open while its VM sleeps, and gets OpenCode's events before the prompt that wakes it", async () => {
-    const { gateway, store } = setup({ awake: false });
+    const { gateway, store, fleet } = setup({ awake: false });
     store.setCheckout("p1", "vm1", "/workspace/app");
-    const fleet = (gateway as unknown as { fleet: EventEmitter & { machineReady(): boolean } }).fleet;
     const auth = { authorization: basic(projectPassword) };
     const controller = new AbortController();
     const response = await send(gateway, "/opencode/p1/api/event?hold", { headers: auth, signal: controller.signal });
@@ -512,6 +518,131 @@ describe("OpenCode gateway", () => {
       expect(event.data).toMatchObject({ title: "VM Bridge", variant: "info" });
       expect(event.data.message).toStartWith("Running on vm1 (");
     }
+  });
+
+  test("the project checkout and a signed worktree survive absolute paths, without overriding explicit locations", async () => {
+    const { gateway, store } = setup();
+    store.setCheckout("p1", "vm1", "/workspace/second");
+    const token = issueSession(projectPassword, "p1", { vmId: "vm1", name: "demo" });
+    const headers = { authorization: basic(token) };
+    await send(gateway, "/api/location", { headers: { authorization: basic(projectPassword) } });
+    await send(gateway, "/api/fs/list", { headers });
+    await send(gateway, "/api/fs/list?location%5Bdirectory%5D=%2Fother", { headers });
+    expect(asked.map(({ path }) => new URL(path, "http://vm").searchParams.get("location[directory]"))).toEqual([
+      "/workspace/second",
+      "/workspace/.worktrees/second/demo",
+      "/other",
+    ]);
+    const created = await send(gateway, "/api/session", { method: "POST", headers, body: JSON.stringify({ title: "Test" }) });
+    expect(await created.json()).toEqual({ title: "Test", location: { directory: "/workspace/.worktrees/second/demo" } });
+    expect((await send(gateway, "/opencode/p1/w/vm1/other/api/info", { headers })).status).toBe(401);
+    expect((await send(gateway, "/api/info", { headers: { authorization: basic(token + "x") } })).status).toBe(401);
+  });
+
+  test("the stock browser redeems once, loads assets and uses a revocable same-origin cookie", async () => {
+    const { gateway, store } = setup();
+    const pair = await send(gateway, "/opencode/p1/api/pair", { method: "POST", headers: { authorization: basic(projectPassword) } });
+    const { code, expires_in } = (await pair.json()) as { code: string; expires_in: number };
+    expect(expires_in).toBe(300);
+    const link = "/auth/connect/" + code;
+    const redirect = await send(gateway, link, { headers: { accept: "text/html" } });
+    expect(redirect.status).toBe(302);
+    expect(redirect.headers.get("location")).toBe("/");
+    const setCookie = redirect.headers.get("set-cookie")!;
+    expect(setCookie).toContain("HttpOnly");
+    expect(setCookie).not.toContain(projectPassword);
+    const cookie = setCookie.split(";")[0]!;
+    expect((await send(gateway, link)).status).toBe(401);
+    for (const path of ["/", "/_assets/app.js", "/assets/Inter.ttf", "/api/info"]) {
+      expect(isOpenCodeRequest(new Request("http://bridge.test" + path, { headers: { cookie } }))).toBe(true);
+      expect((await send(gateway, path, { headers: { cookie } })).status).toBe(200);
+    }
+    expect(asked.every(({ headers }) => !headers.has("cookie"))).toBe(true);
+    expect((await send(gateway, "/api/info", { headers: { cookie, origin: "https://other.test" } })).status).toBe(403);
+    expect((await send(gateway, "/api/info", { headers: { cookie, origin: "https://app.opencode.ai" } })).status).toBe(401);
+    store.setOpenCodePassword("p1", "changed");
+    expect((await send(gateway, "/api/info", { headers: { cookie } })).status).toBe(401);
+  });
+
+  test("a dedicated origin only accepts its own project and public origin checks happen before forwarding", async () => {
+    const domain = "oc.example.com";
+    const { gateway } = setup({ domain });
+    const origin = "https://" + projectHost("p1", domain);
+    const sendToHost = (password: string) =>
+      gateway.fetch(new Request(origin + "/api/info", { headers: { origin, authorization: basic(password) } }), noUpgrade);
+    expect((await sendToHost("other-pass"))?.status).toBe(401);
+    const r = await sendToHost(projectPassword);
+    expect(await r?.json()).toMatchObject({ urls: [origin] });
+    expect(asked[0]!.headers.has("origin")).toBe(false);
+    expect(isOpenCodeRequest(new Request(origin + "/sw.js"), domain)).toBe(true);
+    const options = new Request("http://bridge.test/api/info", {
+      method: "OPTIONS",
+      headers: { origin: "https://app.opencode.ai", "access-control-request-method": "GET" },
+    });
+    expect(isOpenCodeRequest(options)).toBe(true);
+    expect((await gateway.fetch(options, noUpgrade))?.status).toBe(204);
+  });
+
+  test("a held stream maps subscriptions to the real server and requests a resync after sleep", async () => {
+    const { gateway, fleet } = setup({ awake: false });
+    const headers = { authorization: basic(projectPassword) };
+    const events = await send(gateway, "/api/event?hold", { headers });
+    const reader = events.body!.getReader();
+    const frame = async () => JSON.parse(new TextDecoder().decode((await reader.read()).value).slice(6)) as { type: string; data: { stream: string } };
+    const first = await frame();
+    expect(first.data.stream).toBeTruthy();
+    const spaces = [{ space: "app", cursor: "start" }];
+    const reply = await send(gateway, "/api/experimental/space/subscribe", {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ stream: first.data.stream, spaces }),
+    });
+    expect(await reply.json()).toEqual({ stream: "actual-stream", spaces });
+    expect((await frame()).type).toBe("x");
+    fleet.emit("offline", "vm1");
+    await Bun.sleep(30);
+    await send(gateway, "/api/info", { headers });
+    expect(await frame()).toMatchObject({ type: "experimental.space.resync", data: { space: "app" } });
+    await reader.cancel();
+  });
+
+  test("a machine file ticket routes repeated root range reads without substituting the VM password", async () => {
+    const { gateway, calls } = setup();
+    await send(gateway, "/opencode/p1/api/experimental/machine/file/ticket", { method: "POST", headers: { authorization: basic(projectPassword) } });
+    const path = "/api/experimental/machine/file/read?ticket=file-ticket";
+    for (const method of ["GET", "HEAD"]) {
+      expect((await send(gateway, path, { method, headers: { range: "bytes=0-4" } })).status).toBe(200);
+      expect(asked.at(-1)!.headers.has("authorization")).toBe(false);
+      expect(asked.at(-1)!.headers.get("range")).toBe("bytes=0-4");
+    }
+    expect(calls.wake).toBe(1);
+    upstreamStatus = 401;
+    expect((await send(gateway, path)).status).toBe(401);
+    expect(calls.forgot).toBe(0);
+    gateway.disconnect("p1");
+    expect((await send(gateway, path)).status).toBe(401);
+  });
+
+  test("browser upgrades forward only the attachment headers and leave machine authentication to OpenCode", async () => {
+    const seen: Record<string, string>[] = [];
+    const upstream = new OpenCodeServer("vm1", preview(1234), vmPassword, async (_url, headers) => {
+      seen.push(headers);
+      throw new Error("No real socket");
+    });
+    const browser = new Headers({ cookie: "ignored", authorization: basic("ignored"), "x-opencode-browser-other": "ignored" });
+    for (const key of ["ticket", "session", "connection", "protocol"]) browser.set("x-opencode-browser-" + key, key);
+    await upstream.socket("/api/experimental/browser/tunnel", browser, false).catch(() => {});
+    await upstream.socket("/api/experimental/machine/link", undefined, false).catch(() => {});
+    expect(seen).toEqual([
+      {
+        "x-preview": previewHeader,
+        "x-opencode-browser-ticket": "ticket",
+        "x-opencode-browser-session": "session",
+        "x-opencode-browser-connection": "connection",
+        "x-opencode-browser-protocol": "protocol",
+      },
+      { "x-preview": previewHeader },
+    ]);
   });
 
   test("a VM that does not answer gets a fixed error naming nothing of the VM", async () => {

@@ -40,6 +40,7 @@ export interface BridgeRuntime {
   machine?: Machine;
   /** Where VM Bridge can be reached now, for the watch links it gives out. Called only once the bridge is open. */
   addresses: () => Promise<Address[]>;
+  openCodeDomain?: string;
   /** The watch page (see watch/). */
   watchPage: () => Promise<Response>;
   /** Runs once encryption is open, before the fleet reads any saved value: moves older data in, seals or drops plain values. */
@@ -86,9 +87,8 @@ export function openBridge(runtime: BridgeRuntime) {
     if (store.vm(vmId)?.state === "sleeping") void files.refresh(store.projects().filter((project) => project.vms.some((entry) => entry.vmId === vmId)));
   });
   const rpc = new Rpc(hub, clones, branches, traffic, () => secrets.has("github.token"), files);
-  const hasOpenCodeKey = () => Boolean(settings.get("agentProfiles").opencode);
-  const gateway = new T3Gateway(hub, rpc, clients, openCodeLauncher({ store, hub, clones, traffic, hasKey: hasOpenCodeKey, githubToken: () => secrets.get("github.token") }));
-  const opencode = new OpenCodeGateway(store, fleet, traffic, hasOpenCodeKey, (repository, branch) => fetchPullRequestStatus(repository, branch, secrets.get("github.token")));
+  const gateway = new T3Gateway(hub, rpc, clients, openCodeLauncher({ store, hub, clones, traffic, githubToken: () => secrets.get("github.token") }));
+  const opencode = new OpenCodeGateway(store, fleet, traffic, (repository, branch) => fetchPullRequestStatus(repository, branch, secrets.get("github.token")), runtime.openCodeDomain);
   const auth = new DashboardAuth(db, secrets, runtime.passwords);
   const watch = new Watch({
     links: new WatchLinks(db, encryption),

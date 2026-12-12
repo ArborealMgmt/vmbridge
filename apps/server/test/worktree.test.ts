@@ -262,7 +262,7 @@ describe("the resume list", () => {
     const onVm = Promise.withResolvers<{ name: string; branch: string; changedAt: number }[]>();
     const fleet = { worktreesOn: () => onVm.promise } as unknown as Hub["fleet"];
     const clones = { find: () => project } as unknown as Clones;
-    const handle = openCodeLauncher({ store, hub: { fleet } as Hub, clones, traffic: new Traffic(db), hasKey: () => true, githubToken: () => undefined });
+    const handle = openCodeLauncher({ store, hub: { fleet } as Hub, clones, traffic: new Traffic(db), githubToken: () => undefined });
     const ask = async () => {
       const response = await handle(new Request("http://bridge.test/api/vmbridge/opencode?remote=x"));
       return ((await response.json()) as OpenCodeWorktrees).worktrees.map((worktree) => worktree.name);
@@ -290,7 +290,7 @@ describe("closing vmbridge opencode", () => {
     store.addOpenCodeWorktree({ projectId: "p1", vmId: "vm1", name: "ab12cd34", branch: "opencode/ab12cd34", base: "main" });
     const removal = Promise.withResolvers<{ removed: boolean }>();
     const fleet = { removeWorktree: () => removal.promise } as unknown as Hub["fleet"];
-    const handle = openCodeLauncher({ store, hub: { fleet } as Hub, clones: {} as never, traffic: new Traffic(db), hasKey: () => true, githubToken: () => undefined });
+    const handle = openCodeLauncher({ store, hub: { fleet } as Hub, clones: {} as never, traffic: new Traffic(db), githubToken: () => undefined });
     const body = JSON.stringify({ projectId: "p1", vmId: "vm1", name: "ab12cd34" });
     const response = await handle(new Request("http://bridge.test/api/vmbridge/opencode", { method: "DELETE", body }));
     expect(response.status).toBe(202);

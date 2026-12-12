@@ -835,7 +835,7 @@ export interface OpenCodeConnection {
   urls: Address[];
   password: string;
   /**
-   * What OpenCode's QR codes carry: a one-use code that trades for the password at any of `urls`, VM Bridge's own
+   * What OpenCode's QR codes carry: a one-use code that trades for a session token at any of `urls`, VM Bridge's own
    * addresses without the project's path. Null when only this machine can reach VM Bridge.
    */
   pairing: { code: string; urls: string[]; expiresInSeconds: number } | null;

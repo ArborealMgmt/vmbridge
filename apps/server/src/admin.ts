@@ -26,6 +26,7 @@ import { message, providerValues, type Fleet, type Notice } from "./fleet.ts";
 import type { Hub } from "./gateway/hub.ts";
 import { keptIconHeaders, projectIcon } from "./gateway/icons.ts";
 import type { T3Gateway } from "./gateway/http.ts";
+import { projectHost } from "./gateway/opencode-auth.ts";
 import { openCodePrefix, type OpenCodeGateway } from "./gateway/opencode.ts";
 import { newToken } from "./auth/tokens.ts";
 import { githubName } from "./gateway/repos.ts";
@@ -292,9 +293,14 @@ export class Admin {
       const { addresses } = await this.deps.network.info(request);
       const urls = addresses.map((address) => ({ ...address, url: `${address.url}${openCodePrefix}${id}` }));
       // OpenCode's phone app takes only an address without a path, so the QR code carries VM Bridge's own: the code says
-      // which project, and the password it trades for routes each request after. A phone cannot reach this machine's
+      // which project, and the session token it trades for routes each request after. A phone cannot reach this machine's
       // loopback address. The one most devices can reach goes first, as clients keep it.
       const reachable = addressPreference.flatMap((kind) => (kind === "local" ? [] : addresses.filter((address) => address.kind === kind)));
+      if (this.deps.opencode.domain) {
+        const dedicated = { kind: "worker" as const, label: "OpenCode", url: "https://" + projectHost(id, this.deps.opencode.domain) };
+        urls.unshift(dedicated);
+        reachable.unshift(dedicated);
+      }
       const pairing = reachable.length > 0 ? { ...this.deps.opencode.pairingCode(id), urls: reachable.map((address) => address.url) } : null;
       return json({ urls, password, pairing } satisfies OpenCodeConnection);
     }

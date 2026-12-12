@@ -179,7 +179,7 @@ export const setupStampPath = `${root}/setup-stamp`;
  * OpenCode's clients speak its 2.x API, which npm ships as @opencode/cli. npm's opencode-ai is the 1.x line, which
  * T3's own OpenCode agent keeps using, so this one gets its own folder.
  */
-export const openCodeCliVersion = "2.4.2";
+export const openCodeCliVersion = "2.5.1";
 export const openCodeDir = `${root}/opencode`;
 export const openCodeCli = `${openCodeDir}/cli/bin/opencode`;
 /**

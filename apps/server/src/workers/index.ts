@@ -24,6 +24,7 @@ export default {
     if (problems.length > 0) return setupPage(problems);
 
     const path = url.pathname;
+    if (isOpenCodeRequest(request, env.VMBRIDGE_OPENCODE_DOMAIN)) return env.BRIDGE.getByName("bridge").fetch(request);
     if (path === "/") return redirect("/dashboard");
     // The browser keeps the fragment (a pairing link's #token=) across the redirect.
     if (path.startsWith("/dashboard/") && path.endsWith("/")) return redirect(`${path.replace(/\/+$/, "")}${url.search}`);
@@ -33,7 +34,7 @@ export default {
       response.headers.set("cache-control", "no-cache");
       return response;
     }
-    if (path.startsWith("/admin/api/") || isT3Path(path) || isOpenCodeRequest(request) || isWatchPath(path)) return env.BRIDGE.getByName("bridge").fetch(request);
+    if (path.startsWith("/admin/api/") || isT3Path(path) || isWatchPath(path)) return env.BRIDGE.getByName("bridge").fetch(request);
     return new Response("Not found", { status: 404 });
   },
 };

@@ -17,7 +17,7 @@ import { hasLiveWork, type Shell } from "./gateway/types.ts";
 import type { Skills } from "./skills.ts";
 import { Bases } from "./vm/bases.ts";
 import { newToken } from "./auth/tokens.ts";
-import { findWorktreeProgram, fixWorktreeLinks, listWorktreesProgram, NoOpenCodeKey, openCodeBusy, OpenCodeServer, opencodePort, devRelayHeaders, devRelayPort, devRelayProgram, readWorktreeState, removeWorktreeProgram, startOpenCode, stopOpenCode, worktreeName, worktreePath, worktreeStateProgram, type WorktreeState } from "./vm/opencode.ts";
+import { findWorktreeProgram, fixWorktreeLinks, listWorktreesProgram, openCodeBusy, OpenCodeServer, opencodePort, devRelayHeaders, devRelayPort, devRelayProgram, readWorktreeState, removeWorktreeProgram, startOpenCode, stopOpenCode, worktreeName, worktreePath, worktreeStateProgram, type WorktreeState } from "./vm/opencode.ts";
 import { syncSkills } from "./vm/skills.ts";
 import { checkoutRoot, cloneProgram, credentialsFingerprint, prepareVm, quote, readCodexAuth, runProgram, resolveT3Version, startT3, t3Port, writeCodexAuth, writeCredentials, type VmCredentials } from "./vm/runtime.ts";
 
@@ -1094,11 +1094,11 @@ export class Fleet extends EventEmitter<FleetEvents> {
         const running = new OpenCodeServer(vmId, await preview, password, this.openSocket);
         if (await running.answers()) return running;
       }
-      await startOpenCode(box, password, checkout, detail);
+      const deferred = await startOpenCode(box, password, checkout, detail);
       this.traffic.record({ kind: "provider", operation: "start OpenCode", vmId, status: "ok", durationMs: Math.round(performance.now() - started) });
-      return new OpenCodeServer(vmId, await preview, password, this.openSocket);
+      return new OpenCodeServer(vmId, await preview, password, this.openSocket, deferred ? Date.now() + 60_000 : undefined);
     } catch (error) {
-      if (!(error instanceof NoOpenCodeKey)) this.traffic.record({ kind: "provider", operation: "start OpenCode", vmId, status: "error", reason: message(error) });
+      this.traffic.record({ kind: "provider", operation: "start OpenCode", vmId, status: "error", reason: message(error) });
       throw error;
     } finally {
       release();
@@ -1111,7 +1111,11 @@ export class Fleet extends EventEmitter<FleetEvents> {
    */
   async openCodeBusy(vmId: string) {
     const box = this.box(vmId);
-    return box ? openCodeBusy(box).catch(() => true) : false;
+    return box
+      ? openCodeBusy(box, (at) => {
+          if (this.store.snapshot<number>(vmId, "opencode_due") !== at) this.store.saveSnapshot(vmId, "opencode_due", at);
+        }).catch(() => true)
+      : false;
   }
 
   /** Extends provider-side auto-stop timers while agents work. */

@@ -387,6 +387,7 @@ export const migrations = [
     PRIMARY KEY (image_id, seq)
   );
   `,
+  `ALTER TABLE vm_snapshots ADD COLUMN opencode_due TEXT;`,
 ];
 
 /**

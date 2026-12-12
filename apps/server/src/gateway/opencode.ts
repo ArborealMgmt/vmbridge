@@ -1,4 +1,4 @@
-import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
+import { randomBytes } from "node:crypto";
 import type { OpenCodeWorktreeStatus, PullRequestStatus } from "@vmbridge/contracts";
 import { BudgetReached } from "../budget.ts";
 import { message, NoProvider, type Fleet } from "../fleet.ts";
@@ -7,9 +7,10 @@ import { primaryVm, type Store } from "../store.ts";
 import type { Traffic } from "../traffic.ts";
 import { previewTarget } from "../vm/backend.ts";
 import { openCodeCliVersion } from "../vm/runtime.ts";
-import { NoOpenCodeKey, OpenCodeUnreachable, worktreeName, worktreePath, type OpenCodeServer } from "../vm/opencode.ts";
+import { OpenCodeUnreachable, worktreeName, worktreePath, type OpenCodeServer } from "../vm/opencode.ts";
 import type { Viewer, WatchUpgrade } from "../watch/watch.ts";
 import { previewRelay } from "./preview.ts";
+import { allowedOrigin, authenticate, cookieName, dedicatedHost, issueSession, projectHost, sessionCookie, sessionSeconds, type Worktree } from "./opencode-auth.ts";
 import { githubName } from "./repos.ts";
 
 /**
@@ -28,9 +29,9 @@ const retryAfterSeconds = 10;
  * again once the VM is up.
  */
 const infoWaitMs = 3_000;
-const wakingInfo = () =>
+const wakingInfo = (address: string) =>
   Response.json(
-    { version: openCodeCliVersion, pid: 0, hostname: "VM Bridge", urls: [], paths: { tmp: "/tmp/opencode" }, capabilities: { persistentPty: true } },
+    { version: openCodeCliVersion, pid: 0, hostname: "VM Bridge", urls: [address], paths: { tmp: "/tmp/opencode" } },
     { headers: { "cache-control": "no-store" } },
   );
 /** Typing in a terminal counts as activity, but the VM's row is written at most this often for it. */
@@ -65,8 +66,15 @@ const ticketed = [
   /^\/api\/experimental\/client-mcp$/,
 ];
 
-/** As `opencode pair`'s codes: one use, for ten minutes. */
-const pairingMs = 10 * 60_000;
+/** As `opencode pair`'s codes: one use, for five minutes. */
+const pairingMs = 5 * 60_000;
+const browserTunnel = "/api/experimental/browser/tunnel";
+const machineLink = "/api/experimental/machine/link";
+const machineFile = "/api/experimental/machine/file/read";
+const ticketRoute = (path: string) => ticketed.some((pattern) => pattern.test(path)) || path === machineFile;
+const issuesTicket = /^\/api\/(?:pty\/[\w-]+\/connect-token|experimental\/(?:persistent-pty\/[\w-]+\/connect-token|client-mcp\/token|machine\/file\/ticket))$/;
+type Destination = { projectId: string; worktree: Worktree | null };
+type Ticket = Destination & { vmId: string; expires: number };
 /**
  * Where OpenCode's clients trade a pairing code for a password. VM Bridge answers it, at the root too: OpenCode's phone
  * app takes only an address without a path, and the code says which project it is for.
@@ -74,7 +82,7 @@ const pairingMs = 10 * 60_000;
 const connectPath = /^\/auth\/connect\/([^/]+)$/;
 
 /** Pairing on the VM would hand out a credential for its own server, which only VM Bridge holds. */
-const blocked = (path: string) => path === "/api/pair" || path.startsWith("/api/pair/") || path.startsWith("/auth/");
+const blocked = (path: string) => /^\/(?:api\/pair(?:[;/]|$)|auth\/)/i.test(path) && path !== "/api/pair";
 
 /** VM Bridge answers this itself, at a worktree's address, for `vmbridge opencode`'s sidebar. */
 const statusPath = "/vmbridge/status";
@@ -129,23 +137,28 @@ export function givenPassword(request: Request, url: URL): string | null {
     return null;
   }
   const colon = decoded.indexOf(":");
-  return colon < 0 ? null : decoded.slice(colon + 1);
+  return decoded.slice(0, colon) === "opencode" ? decoded.slice(colon + 1) : null;
 }
 
 const atRoot = (path: string) => path === "/openapi.json" || path.startsWith("/api/");
 
-/**
- * Requests for OpenCode: under a project's address, a pairing code at the root, or at the root with a password, which
- * T3's clients never send.
- */
-export function isOpenCodeRequest(request: Request) {
-  const url = new URL(request.url);
-  if (url.pathname.startsWith(openCodePrefix) || connectPath.test(url.pathname)) return true;
-  return atRoot(url.pathname) && givenPassword(request, url) !== null;
+// The first browser request after a pairing redirect and the app's root-relative assets carry a cookie.
+// Leave the dashboard and T3's bearer-authenticated routes on their existing listeners.
+function webPath(path: string) {
+  return path === "/" || /^\/(?:_assets|assets|icons|fonts|sounds|server)\//.test(path) || /^\/(?:favicon.ico|site.webmanifest|registerSW.js|manifest.webmanifest)$/.test(path);
 }
 
-const digest = (text: string) => createHash("sha256").update(text).digest();
-const same = (given: string, expected: string) => timingSafeEqual(digest(given), digest(expected));
+export function isOpenCodeRequest(request: Request, domain?: string) {
+  const url = new URL(request.url);
+  const path = url.pathname;
+  if (dedicatedHost(url, domain) || path.startsWith(openCodePrefix) || connectPath.test(path)) return true;
+  if (/^Bearer\s/i.test(request.headers.get("authorization") ?? "")) return false;
+  if (atRoot(path)) {
+    if (givenPassword(request, url) !== null || (ticketRoute(path) && url.searchParams.has("ticket"))) return true;
+    if (request.method === "OPTIONS" && request.headers.has("access-control-request-method")) return true;
+  }
+  return (atRoot(path) || webPath(path)) && !!sessionCookie(request, url);
+}
 
 const problem = (status: number, text: string, headers: Record<string, string> = {}) =>
   Response.json({ message: text }, { status, headers });
@@ -160,7 +173,7 @@ function unauthorized(request: Request) {
   return Response.json({ _tag: "UnauthorizedError", message: "Authentication required" }, { status: 401, headers });
 }
 
-/** Every request needs the password, so a preflight can be answered for any origin. OpenCode's answers say who may read them. */
+/** Only called after validating the browser origin. */
 function preflight(request: Request) {
   return new Response(null, {
     status: 204,
@@ -208,6 +221,9 @@ async function* frames(body: ReadableStream<Uint8Array>) {
 interface HeldStream {
   projectId: string;
   vmId: string;
+  clientId?: string;
+  upstreamId?: string;
+  spaces: Set<string>;
   attached(): boolean;
   /** Resolves once the stream gets the VM's events, or has closed because it could not. */
   attach(server: OpenCodeServer): Promise<void>;
@@ -243,21 +259,23 @@ interface Seen {
 export class OpenCodeGateway {
   /** Aborted as a VM goes offline, ending every request and event stream open to its OpenCode. */
   private readonly ends = new Map<string, AbortController>();
-  private readonly relays = new Set<{ vmId: string; end: (code: number, reason: string) => void }>();
+  private readonly relays = new Set<{ projectId: string; vmId: string; end: (code: number, reason: string) => void }>();
   private readonly held = new Set<HeldStream>();
   private readonly touched = new Map<string, number>();
   /** When each worktree's use was last noted, by `<project>/<name>`. */
   private readonly worktreeUses = new Map<string, number>();
-  private readonly pairings = new Map<string, { projectId: string; expires: number }>();
+  private readonly pairings = new Map<string, Destination & { expires: number }>();
+  // Browser sockets and media elements can drop the base path and send only the upstream ticket.
+  private readonly tickets = new Map<string, Ticket>();
+  private readonly projectEnds = new Map<string, AbortController>();
 
   constructor(
     private readonly store: Store,
     private readonly fleet: Fleet,
     private readonly traffic: Traffic,
-    /** Whether VM Bridge has an OpenCode key to give VMs. OpenCode is not started without one. */
-    private readonly hasKey: () => boolean,
     /** The pull request from a branch of a GitHub repository (`owner/name`), as GitHub answers with VM Bridge's token. */
     private readonly pullRequest: (repository: string, branch: string) => Promise<PullRequestStatus | null>,
+    readonly domain?: string,
     /**
      * How long a request waits for its VM to wake and OpenCode to start before it is told to try again. OpenCode's
      * clients wait as long as it takes, so this is just under the 100 seconds Cloudflare's tunnel waits for an answer.
@@ -284,37 +302,48 @@ export class OpenCodeGateway {
 
   /** Ends a project's open OpenCode connections, as after its password changed. */
   disconnect(projectId: string) {
-    const project = this.store.project(projectId);
-    const vmId = project && primaryVm(project)?.vmId;
-    if (vmId) this.end(vmId, "The password changed");
+    this.projectEnds.get(projectId)?.abort();
+    this.projectEnds.delete(projectId);
+    for (const relay of this.relays) if (relay.projectId === projectId) relay.end(1001, "The password changed");
+    for (const [key, ticket] of this.tickets) if (ticket.projectId === projectId) this.tickets.delete(key);
     for (const stream of this.held) if (stream.projectId === projectId) stream.close();
     for (const [code, pairing] of this.pairings) if (pairing.projectId === projectId) this.pairings.delete(code);
   }
 
-  /** A code an OpenCode client trades once, at the project's address, for its password, as a scanned `opencode pair` QR code does. */
-  pairingCode(projectId: string) {
+  pairingCode(projectId: string, worktree: Worktree | null = null) {
     const now = Date.now();
     for (const [code, pairing] of this.pairings) if (pairing.expires <= now) this.pairings.delete(code);
     const code = randomBytes(16).toString("base64url");
-    this.pairings.set(code, { projectId, expires: now + pairingMs });
+    this.pairings.set(code, { projectId, worktree, expires: now + pairingMs });
     return { code, expiresInSeconds: pairingMs / 1000 };
   }
 
-  /**
-   * Answers as OpenCode's own server does for a client that wants JSON. The client asks from any origin, as a web app.
-   * At a project's address the code must be that project's; at the root (`projectId` null) it names the project.
-   */
-  private redeem(request: Request, projectId: string | null, code: string, seen: Seen) {
+  private browserSession(url: URL, token: string) {
+    const secure = url.protocol === "https:" ? "; Secure" : "";
+    return new Response(null, {
+      status: 302,
+      headers: {
+        "set-cookie": `${cookieName(url)}=${token}; Path=/; HttpOnly; SameSite=Lax; Max-Age=${sessionSeconds}${secure}`,
+        "cache-control": "no-store",
+        "referrer-policy": "no-referrer",
+        location: "/",
+      },
+    });
+  }
+
+  private redeem(request: Request, projectId: string | null, code: string, seen: Seen, url: URL) {
     const pairing = this.pairings.get(code);
     const valid = pairing && (projectId === null || pairing.projectId === projectId) && pairing.expires > Date.now();
     const password = valid ? this.store.openCodePassword(pairing.projectId) : null;
     const headers = { "access-control-allow-origin": request.headers.get("origin") ?? "*", "cache-control": "no-store", vary: "Origin" };
-    if (!password) {
+    if (!pairing || !password) {
       seen.refusal = "expired pairing code";
       return Response.json({ _tag: "UnauthorizedError", message: "Pairing link expired or already used" }, { status: 401, headers });
     }
     this.pairings.delete(code);
-    return Response.json({ token: password }, { headers });
+    const token = issueSession(password, pairing.projectId, pairing.worktree);
+    if (request.headers.get("accept")?.includes("text/html")) return this.browserSession(url, token);
+    return Response.json({ token }, { headers });
   }
 
   private touch(vmId: string) {
@@ -332,10 +361,11 @@ export class OpenCodeGateway {
       seen.failure = message(error);
       // These say what to change in VM Bridge. Any other error goes out as a fixed text, as a provider's or the VM's
       // own could name the VM's address.
-      if (error instanceof NoOpenCodeKey || error instanceof BudgetReached || error instanceof NoProvider) return problem(503, error.message);
+      if (error instanceof BudgetReached || error instanceof NoProvider) return problem(503, error.message);
       return problem(502, "VM Bridge could not reach OpenCode on this project's VM.");
     });
-    const path = logPath(this.target(new URL(request.url))?.path.split("?")[0] ?? "/");
+    const logged = this.target(new URL(request.url))?.path.split("?")[0] ?? "/";
+    const path = logged.startsWith("/auth/") ? "/auth/connect/:code" : logPath(logged);
     if (seen.refusal) this.traffic.refused({ path: `OpenCode ${path}`, reason: seen.refusal });
     else if (seen.vmId) {
       const ok = !response || response.status < 400;
@@ -355,7 +385,7 @@ export class OpenCodeGateway {
    * The project a request names in its path, if any, the worktree on one of its VMs, and the path and query to ask the
    * VM, without the password.
    */
-  private target(url: URL): { projectId: string | null; worktree: { vmId: string; name: string } | null; path: string } | null {
+  private target(url: URL): { projectId: string | null; worktree: Worktree | null; path: string } | null {
     let projectId: string | null = null;
     let worktree = null;
     let path = url.pathname;
@@ -371,60 +401,106 @@ export class OpenCodeGateway {
         worktree = { vmId: named[1]!, name: named[2]! };
         path = named[3] ?? "/";
       }
-    } else if (!atRoot(path) && !connectPath.test(path)) return null;
+    }
+    if (dedicatedHost(url, this.domain)) {
+      const owner = this.store.projects().find((row) => projectHost(row.id, this.domain!) === url.hostname);
+      if (!owner || (projectId && owner.id !== projectId)) return null;
+      projectId = owner.id;
+    }
     const query = new URLSearchParams(url.search);
     query.delete("auth_token");
     const search = query.toString();
     return { projectId, worktree, path: search ? `${path}?${search}` : path };
   }
 
-  /**
-   * A worktree address's folder on the VM. OpenCode's terminal app first asks for the folder it runs in on this
-   * computer, which the VM lacks, then for the server's own folder without naming one: that answer is the worktree, so
-   * it works there.
-   */
-  private atWorktree(path: string, method: string, folder: string) {
-    const [pathname, search = ""] = path.split("?") as [string, string?];
+  // Only operations that accept a location use the checkout as their default. Session IDs and explicit
+  // workspace references are already unambiguous and must keep their own locations.
+  private atFolder(path: string, folder: string) {
+    const [pathname, search] = path.split("?");
     const query = new URLSearchParams(search);
-    if (method !== "GET" || pathname !== "/api/location" || query.has(locationKey)) return path;
+    if (query.has(locationKey) || query.has("location[workspace]")) return path;
+    const scoped =
+      /^\/api\/(?:location$|agent|plugin|model|provider|integration|mcp|form|permission\/request|fs|command|skill|rpc|pty|shell|reference|vcs|debug\/location|websearch|config$|experimental\/(?:integration|mcp|client-mcp|fs|skill|artifacts|usage|flag|browser\/tunnel))(?:\/|$)/;
+    if (!scoped.test(pathname!)) return path;
     query.set(locationKey, folder);
     return `${pathname}?${query}`;
   }
 
-  private accepts(projectId: string, password: string | null) {
-    const expected = this.store.openCodePassword(projectId);
-    return password !== null && expected !== null && same(password, expected);
-  }
-
-  private projectFor(password: string) {
-    return this.store.projects().find((project) => this.accepts(project.id, password));
-  }
-
   private async route(request: Request, relay: WatchUpgrade, seen: Seen): Promise<Response | undefined> {
-    if (request.method === "OPTIONS") return preflight(request);
     const url = new URL(request.url);
+    if (request.headers.get("x-forwarded-proto") === "https") url.protocol = "https:";
     const target = this.target(url);
     if (!target) return notFound();
     const pathname = target.path.split("?")[0]!;
     // `..` in any spelling, `%2e%2e` too, or a second `//`, would leave the path VM Bridge checked.
     if (new URL(pathname, "http://vm").pathname !== pathname) return notFound();
     const code = request.method === "GET" ? connectPath.exec(pathname)?.[1] : undefined;
-    if (code) return this.redeem(request, target.projectId, code, seen);
+    const devPort = devPortPath.exec(target.path);
+    const origin = request.headers.get("origin");
+    const cookie = sessionCookie(request, url);
+    const explicit = givenPassword(request, url);
+    const sameOrigin = (!origin || origin === url.origin) && !["cross-site", "same-site"].includes(request.headers.get("sec-fetch-site") ?? "");
+    if (!devPort && !allowedOrigin(request, url) && !(origin === "null" && /^\/api\/experimental\/artifacts\/[^/]+\/view\//.test(pathname))) {
+      return problem(403, "Origin not allowed");
+    }
+    if (request.method === "OPTIONS") return preflight(request);
+    if (code) return this.redeem(request, target.projectId, code, seen, url);
     if (blocked(pathname)) return notFound();
 
     const upgrade = request.headers.get("upgrade")?.toLowerCase() === "websocket";
-    const password = givenPassword(request, url);
-    let project = target.projectId === null ? undefined : (this.store.project(target.projectId) ?? undefined);
-    let signedIn = false;
-    if (password !== null) {
-      if (target.projectId === null) project = this.projectFor(password);
-      signedIn = Boolean(project && this.accepts(project.id, password));
-    }
-    const withTicket = upgrade && url.searchParams.has("ticket") && ticketed.some((pattern) => pattern.test(pathname));
-    // An unknown project gets the same answer as a wrong password.
-    if (!project || (!signedIn && !withTicket)) {
-      seen.refusal = password === null ? "no password" : "wrong password";
+    const navigation = request.method === "GET" && webPath(pathname) && request.headers.get("sec-fetch-mode") === "navigate";
+    const password = explicit ?? ((sameOrigin || navigation) && !devPort ? cookie : undefined);
+    const identity = password ? authenticate(this.store, target.projectId, password) : null;
+    const ticket = url.searchParams.get("ticket");
+    const read = pathname === machineFile && (request.method === "GET" || request.method === "HEAD");
+    const ticketedRequest = !!ticket && url.searchParams.getAll("ticket").length === 1 && ticketRoute(pathname) && (read || upgrade);
+    const issued = ticketedRequest ? this.tickets.get(ticket) : undefined;
+    if (ticketedRequest && (!issued || issued.expires <= Date.now() || (target.projectId && issued.projectId !== target.projectId)))
       return unauthorized(request);
+    if (issued && identity && issued.projectId !== identity.projectId) return unauthorized(request);
+    const owner = issued ?? identity;
+    if (owner?.worktree) {
+      if (target.worktree && (target.worktree.vmId !== owner.worktree.vmId || target.worktree.name !== owner.worktree.name)) return unauthorized(request);
+      target.worktree = owner.worktree;
+    }
+    const projectId = target.projectId ?? owner?.projectId;
+    const project = projectId ? this.store.project(projectId) : null;
+    const handshake = upgrade && (pathname === machineLink || (pathname === browserTunnel && !!request.headers.get("x-opencode-browser-ticket")));
+    const signedIn = !!identity;
+    // The browser shell is public on a stock server. Serve it on a dedicated host without giving the
+    // request a VM password or starting a VM for unauthenticated visitors.
+    if (
+      !signedIn &&
+      project &&
+      dedicatedHost(url, this.domain) &&
+      (webPath(pathname) || pathname === "/sw.js") &&
+      (request.method === "GET" || request.method === "HEAD")
+    ) {
+      const vmId = primaryVm(project)?.vmId;
+      const running = vmId && (await this.fleet.runningOpenCode(vmId));
+      if (vmId && running) return this.forward(request, project.id, vmId, running, target.path, seen, false);
+    }
+    // OpenCode itself validates these narrowly scoped credentials. Never attach a VM password to them.
+    if (!project || (!signedIn && !ticketedRequest && !handshake)) {
+      seen.refusal = password ? "wrong password" : "no password";
+      return unauthorized(request);
+    }
+    if (!signedIn && !this.store.openCodePassword(project.id)) return unauthorized(request);
+    if (target.worktree && !project.vms.some((entry) => entry.vmId === target.worktree!.vmId)) return notFound();
+    if (pathname === "/api/pair") {
+      if (!signedIn || request.method !== "POST") return notFound();
+      const pairing = this.pairingCode(project.id, target.worktree);
+      return Response.json({ code: pairing.code, expires_in: pairing.expiresInSeconds }, { headers: { "cache-control": "no-store" } });
+    }
+    if (
+      signedIn &&
+      pathname === "/" &&
+      request.method === "GET" &&
+      explicit &&
+      request.headers.get("accept")?.includes("text/html") &&
+      (url.pathname !== "/" || !cookie)
+    ) {
+      return this.browserSession(url, issueSession(this.store.openCodePassword(project.id)!, project.id, target.worktree));
     }
     if (signedIn && request.method === "GET" && pathname === statusPath) {
       if (!target.worktree) return notFound();
@@ -432,13 +508,13 @@ export class OpenCodeGateway {
       if (shown !== null) await this.vmChange(target.worktree.vmId, shown, request.signal);
       return await this.worktreeStatus(project.id, project.url, target.worktree);
     }
-    const devPort = signedIn ? devPortPath.exec(target.path) : null;
-    if (devPort) {
+    if (devPort && signedIn) {
       const port = Number(devPort[1]);
       const rest = target.path.slice(devPort[0].length);
-      return target.worktree && port <= 65_535 ? await this.devServer(request, relay, target.worktree.vmId, port, rest.startsWith("/") ? rest : `/${rest}`) : notFound();
+      return target.worktree && port <= 65_535
+        ? await this.devServer(request, relay, project.id, target.worktree.vmId, port, rest.startsWith("/") ? rest : `/${rest}`)
+        : notFound();
     }
-    if (!this.hasKey()) return problem(503, new NoOpenCodeKey().message);
 
     // A worktree's VM, which must be one of the project's, holding its checkout.
     let folder: string | null = null;
@@ -457,6 +533,11 @@ export class OpenCodeGateway {
       return new Response(null, { status: 202, headers: { "cache-control": "no-store" } });
     }
     const known = target.worktree?.vmId ?? primaryVm(project)?.vmId;
+    if (issued && known !== issued.vmId) return unauthorized(request);
+    if (issued && ticket && upgrade) this.tickets.delete(ticket);
+    const suffix = target.worktree ? `/w/${target.worktree.vmId}/${target.worktree.name}` : "";
+    let address = url.origin + openCodePrefix + project.id + suffix;
+    if (this.domain) address = dedicatedHost(url, this.domain) ? url.origin : "https://" + projectHost(project.id, this.domain);
     const events = request.method === "GET" && pathname === "/api/event";
     if (events && known) {
       if (target.worktree) this.noteUse(project.id, target.worktree.name, request, pathname);
@@ -467,35 +548,95 @@ export class OpenCodeGateway {
       return this.holdEvents(request, project.id, known, target.path, toast);
     }
     // Neither wakes a sleeping VM: a ticket comes from a VM that was awake, and an event stream is held while it sleeps.
-    const waking = signedIn && !events;
+    const waking = signedIn && !events && !handshake && !ticketedRequest;
     let ready: Promise<{ vmId: string; server: OpenCodeServer }>;
     if (waking) ready = target.worktree ? this.wakeVm(target.worktree.vmId) : this.wake(project.id);
-    else if (known && this.fleet.machineReady(known)) ready = this.fleet.opencode(known).then((server) => ({ vmId: known, server }));
-    else return tryAgain("This project's VM is asleep. Send a request to wake it.");
+    else if (known && this.fleet.machineReady(known)) {
+      const running = await this.fleet.runningOpenCode(known);
+      if (!running) return tryAgain("OpenCode is not running on this VM.");
+      ready = Promise.resolve({ vmId: known, server: running });
+    } else return tryAgain("This project's VM is asleep. Send a request to wake it.");
     const info = waking && request.method === "GET" && pathname === "/api/info";
     const found = await within(ready, info ? Math.min(infoWaitMs, this.wakeWaitMs) : this.wakeWaitMs);
-    if (!found) return info ? wakingInfo() : tryAgain("This project's VM is waking. Try again in a moment.");
-    // A new password while this waited ended only the connections open then, so this one is checked again.
-    if (signedIn && !this.accepts(project.id, password)) {
-      seen.refusal = "wrong password";
-      return unauthorized(request);
-    }
+    if (!found) return info ? wakingInfo(address) : tryAgain("This project's VM is waking. Try again in a moment.");
     const { vmId, server } = found;
     seen.vmId = vmId;
     if (target.worktree) this.noteUse(project.id, target.worktree.name, request, pathname);
-    const path = folder ? this.atWorktree(target.path, request.method, folder) : target.path;
+    folder ??= this.store.project(project.id)?.vms.find((entry) => entry.vmId === vmId)?.checkoutPath ?? null;
+    const path = folder ? this.atFolder(target.path, folder) : target.path;
     // A prompt that woke the VM makes events the clients' held streams must see, so they reach OpenCode first.
     const waiting = [...this.held].filter((stream) => stream.vmId === vmId && !stream.attached()).map((stream) => stream.attach(server));
     if (waiting.length > 0) await within(Promise.all(waiting), attachWaitMs);
+    // Credentials can rotate during a long wake. Check again before opening either transport.
+    if (signedIn && !authenticate(this.store, project.id, password!)) {
+      seen.refusal = "wrong password";
+      return unauthorized(request);
+    }
     if (upgrade) {
       const open = () =>
-        server.socket(path).catch((error: unknown) => {
-          if (error instanceof OpenCodeUnreachable) this.fleet.forgetOpenCode(vmId, server);
+        server.socket(path, pathname === browserTunnel ? request.headers : undefined, !ticketedRequest && !handshake).catch((error: unknown) => {
+          if (error instanceof OpenCodeUnreachable && !handshake && !ticketedRequest) this.fleet.forgetOpenCode(vmId, server);
           throw error;
         });
-      return this.socket(request, relay, vmId, open, seen);
+      return this.socket(request, relay, project.id, vmId, open, seen);
     }
-    return this.forward(request, vmId, server, path, seen);
+    if (folder && request.method === "POST" && (pathname === "/api/session" || pathname === "/api/experimental/session/import")) {
+      const body = await request
+        .clone()
+        .json()
+        .catch(() => null);
+      if (body && typeof body === "object" && !Array.isArray(body) && !("parentID" in body && body.parentID) && !("location" in body && body.location)) {
+        request = new Request(request, { body: JSON.stringify({ ...body, location: { directory: folder } }) });
+      }
+    }
+    if (request.method === "POST" && (pathname === "/api/experimental/space/subscribe" || pathname === "/api/experimental/space/unsubscribe")) {
+      return this.subscription(request, project.id, vmId, server, path, seen, pathname.endsWith("/subscribe"));
+    }
+    const response = await this.forward(request, project.id, vmId, server, path, seen, !ticketedRequest);
+    if (response.ok && info) {
+      const data = (await response.json()) as Record<string, unknown>;
+      return Response.json({ ...data, urls: [address] }, { headers: response.headers });
+    }
+    if (response.ok && request.method === "POST" && issuesTicket.test(pathname)) {
+      await this.rememberTicket(response, project.id, target.worktree, vmId, password!);
+    }
+    return response;
+  }
+
+  private async rememberTicket(response: Response, projectId: string, worktree: Worktree | null, vmId: string, password: string) {
+    const result = (await response
+      .clone()
+      .json()
+      .catch(() => null)) as {
+      data?: { ticket?: string; expires_in?: number; url?: string; expires?: number };
+    } | null;
+    const data = result?.data;
+    const key = data?.ticket ?? (data?.url && URL.parse(data.url, "http://vm")?.searchParams.get("ticket"));
+    const now = Date.now();
+    const expires = data?.expires ?? now + (data?.expires_in ?? 0) * 1000;
+    if (!key || expires <= now || !authenticate(this.store, projectId, password)) return;
+    for (const [id, entry] of this.tickets) if (entry.expires <= now) this.tickets.delete(id);
+    this.tickets.set(key, { projectId, worktree, vmId, expires });
+  }
+
+  // A held connection outlives the upstream subscription. Translate only the ID for this project and VM.
+  private async subscription(request: Request, projectId: string, vmId: string, server: OpenCodeServer, path: string, seen: Seen, subscribe: boolean) {
+    const body = (await request
+      .clone()
+      .json()
+      .catch(() => null)) as { stream?: string; spaces?: unknown[] } | null;
+    const stream = body?.stream && [...this.held].find((item) => item.projectId === projectId && item.vmId === vmId && item.clientId === body.stream);
+    if (!stream || !body || !Array.isArray(body.spaces)) return problem(400, "Unknown event stream");
+    if (!stream.upstreamId) return tryAgain("The event stream is connecting.");
+    const mapped = new Request(request, { body: JSON.stringify({ ...body, stream: stream.upstreamId }) });
+    const response = await this.forward(mapped, projectId, vmId, server, path, seen);
+    if (response.ok) {
+      for (const entry of body.spaces) {
+        if (subscribe && entry && typeof entry === "object" && "space" in entry && typeof entry.space === "string") stream.spaces.add(entry.space);
+        else if (!subscribe && typeof entry === "string") stream.spaces.delete(entry);
+      }
+    }
+    return response;
   }
 
   /**
@@ -514,8 +655,16 @@ export class OpenCodeGateway {
     const send = (text: string) => {
       if (!closed) controller?.enqueue(encoder.encode(text));
     };
+    // Allow an awake server to supply its own handshake. A slow wake still has to beat the client timeout.
+    const announce = () => {
+      if (closed || stream.clientId) return;
+      stream.clientId = crypto.randomUUID();
+      send(eventFrame({ type: "server.connected", data: { stream: stream.clientId } }));
+    };
+    const fallback = setTimeout(announce, 1_000);
     const close = () => {
       if (closed) return;
+      clearTimeout(fallback);
       closed = true;
       clearInterval(heartbeat);
       upstream?.abort();
@@ -529,14 +678,25 @@ export class OpenCodeGateway {
       const ending = new AbortController();
       const slept = this.endSignal(vmId);
       const signal = AbortSignal.any([request.signal, ending.signal]);
-      const response = await this.forward(new Request(request.url, { headers: request.headers, signal }), vmId, server, path, {}).catch(() => null);
+      const response = await this.forward(new Request(request.url, { headers: request.headers, signal }), projectId, vmId, server, path, {}).catch(() => null);
       const events = response?.ok && response.body ? frames(response.body)[Symbol.asyncIterator]() : null;
       const first = await events?.next().catch(() => null);
       // Without OpenCode's events, the client reloads from a stream of its own.
-      if (!events || !first || first.done || closed) return close();
+      if (closed) return ending.abort();
+      if (!events || !first || first.done) return close();
       upstream = ending;
-      // The client had VM Bridge's own `server.connected`, and a second could make it start over.
-      if (!first.value.includes('"type":"server.connected"')) send(first.value);
+      clearTimeout(fallback);
+      const event = JSON.parse(first.value.slice("data:".length)) as { type: string; data?: { stream?: string } };
+      if (event.type !== "server.connected") return close();
+      stream.upstreamId = event.data?.stream;
+      if (!stream.clientId) {
+        stream.clientId = stream.upstreamId ?? crypto.randomUUID();
+        send(first.value);
+      } else {
+        // The upstream lost its subscriptions during sleep. Let clients resume from their own durable cursors.
+        for (const space of stream.spaces) send(eventFrame({ type: "experimental.space.resync", data: { space } }));
+        stream.spaces.clear();
+      }
       if (toast) send(toast);
       toast = null;
       void (async () => {
@@ -544,6 +704,7 @@ export class OpenCodeGateway {
           for (let next = await events.next(); !next.done && !closed; next = await events.next()) send(next.value);
         } catch {}
         upstream = null;
+        stream.upstreamId = undefined;
         // Past the VM's sleep, the client keeps its stream. Ended any other way, as OpenCode stopping, it may have
         // missed events, so it reconnects and loads again.
         if (!slept.aborted) close();
@@ -551,7 +712,9 @@ export class OpenCodeGateway {
     };
     const attach = (server: OpenCodeServer) => {
       if (closed || upstream) return Promise.resolve();
-      attaching ??= connect(server).finally(() => (attaching = null));
+      attaching ??= connect(server)
+        .catch(close)
+        .finally(() => (attaching = null));
       return attaching;
     };
     // Awake without a request from this client, as for T3, it gets OpenCode's events too. Never woken from here.
@@ -564,13 +727,13 @@ export class OpenCodeGateway {
       send(": heartbeat\n\n");
       join();
     }, heartbeatMs);
-    const stream: HeldStream = { projectId, vmId, attached: () => upstream !== null, attach, close };
+    const stream: HeldStream = { projectId, vmId, spaces: new Set(), attached: () => upstream !== null, attach, close };
     this.held.add(stream);
     request.signal.addEventListener("abort", close, { once: true });
     const body = new ReadableStream<Uint8Array>({
       start: (started) => {
         controller = started;
-        send(eventFrame({ type: "server.connected", data: {} }));
+        if (!this.fleet.machineReady(vmId)) announce();
         join();
       },
       cancel: close,
@@ -633,20 +796,30 @@ export class OpenCodeGateway {
    * a dev server's cookies pass both ways, as its app may sign in with them, except the preview's own credentials.
    * It is not recorded as traffic: a dev server's page loads hundreds of files.
    */
-  private async devServer(request: Request, relay: WatchUpgrade, vmId: string, port: number, path: string) {
+  private async devServer(request: Request, relay: WatchUpgrade, projectId: string, vmId: string, port: number, path: string) {
     const preview = await this.fleet.portPreview(vmId, port);
     if (!preview) return tryAgain("This worktree's VM is asleep. A prompt in OpenCode wakes it.");
     const target = previewTarget(preview, path);
     const own = Object.entries(preview.headers ?? {});
     if (request.headers.get("upgrade")?.toLowerCase() === "websocket") {
       target.protocol = target.protocol === "https:" ? "wss:" : "ws:";
-      const protocols = request.headers.get(protocolsHeader)?.split(",").map((protocol) => protocol.trim()).filter(Boolean);
-      return this.socket(request, relay, vmId, () => this.fleet.openSocket(target, Object.fromEntries(own), 15_000, protocols), {});
+      const protocols = request.headers
+        .get(protocolsHeader)
+        ?.split(",")
+        .map((protocol) => protocol.trim())
+        .filter(Boolean);
+      return this.socket(request, relay, projectId, vmId, () => this.fleet.openSocket(target, Object.fromEntries(own), 15_000, protocols), {});
     }
     const headers = new Headers(request.headers);
     // The app's own credentials pass. Basic auth is VM Bridge's password, which the sidebar sends as `auth_token`
     // instead so an app's own `Authorization` reaches it.
     const ownAuthorization = headers.get("authorization");
+    const cookies = headers
+      .get("cookie")
+      ?.split(";")
+      .filter((item) => !/^(?:vmb_opencode(?:_\d+)?|(?:__Host-)?vmbridge_session)=/.test(item.trim()));
+    if (cookies?.length) headers.set("cookie", cookies.join(";"));
+    else headers.delete("cookie");
     for (const name of droppedRequestHeaders) if (name !== "cookie") headers.delete(name);
     if (ownAuthorization && !/^Basic\s/i.test(ownAuthorization)) headers.set("authorization", ownAuthorization);
     headers.delete(protocolsHeader);
@@ -717,12 +890,19 @@ export class OpenCodeGateway {
     return { vmId, server: await this.fleet.opencode(vmId) };
   }
 
-  private async forward(request: Request, vmId: string, server: OpenCodeServer, path: string, seen: Seen) {
+  private async forward(request: Request, projectId: string, vmId: string, server: OpenCodeServer, path: string, seen: Seen, authenticateVm = true) {
     const headers = new Headers(request.headers);
     for (const name of droppedRequestHeaders) headers.delete(name);
     headers.set("accept-encoding", "identity");
     const hasBody = request.method !== "GET" && request.method !== "HEAD" && request.body !== null;
-    const signal = AbortSignal.any([request.signal, this.endSignal(vmId)]);
+    const origin = headers.get("origin");
+    if (origin && new URL(request.url).host === URL.parse(origin)?.host) headers.delete("origin");
+    let projectEnd = this.projectEnds.get(projectId);
+    if (!projectEnd) {
+      projectEnd = new AbortController();
+      this.projectEnds.set(projectId, projectEnd);
+    }
+    const signal = AbortSignal.any([request.signal, this.endSignal(vmId), projectEnd.signal]);
     // OpenCode's terminal app gives up on an event stream that shows no event within 2 seconds, which starting OpenCode
     // after a wake takes longer than. Asking for it would only fail, so the VM is not asked.
     if (signal.aborted) {
@@ -733,7 +913,11 @@ export class OpenCodeGateway {
     const release = this.fleet.lease(vmId);
     let upstream: Response;
     try {
-      upstream = await server.fetch(path, { method: request.method, headers, ...(hasBody ? { body: request.body, duplex: "half" } : {}), signal });
+      upstream = await server.fetch(
+        path,
+        { method: request.method, headers, ...(hasBody ? { body: request.body, duplex: "half" } : {}), signal },
+        authenticateVm,
+      );
     } catch (error) {
       // A request the client gave up on, or that the VM's sleep ended, says nothing of the server. Forgetting it would
       // start OpenCode again for the client's next try, which it gives up on too, so the app would never reconnect.
@@ -742,7 +926,7 @@ export class OpenCodeGateway {
     } finally {
       release();
     }
-    if (upstream.status === 401) {
+    if (upstream.status === 401 && authenticateVm) {
       // The VM's server has another password than VM Bridge gave it. The next request starts it with VM Bridge's.
       this.fleet.forgetOpenCode(vmId, server);
       await upstream.body?.cancel();
@@ -755,8 +939,8 @@ export class OpenCodeGateway {
     return new Response(upstream.body, { status: upstream.status, statusText: upstream.statusText, headers: answer });
   }
 
-  private socket(request: Request, relay: WatchUpgrade, vmId: string, open: () => Promise<WebSocket>, seen: Seen) {
-    const stream = { vmId, ...previewRelay(open, () => this.relays.delete(stream)) };
+  private socket(request: Request, relay: WatchUpgrade, projectId: string, vmId: string, open: () => Promise<WebSocket>, seen: Seen) {
+    const stream = { projectId, vmId, ...previewRelay(open, () => this.relays.delete(stream)) };
     const viewer: Viewer = {
       ...stream.viewer,
       received: (data) => {

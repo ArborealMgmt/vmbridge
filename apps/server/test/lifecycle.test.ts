@@ -123,7 +123,7 @@ function setup(skillRoots?: string[]) {
    * What OpenCode's server on the VM says about its agents, or another probe `answer`, and how often VM Bridge stopped
    * it. With `failStop`, stopping it fails.
    */
-  const opencode = { busy: false, answer: undefined as string | undefined, stops: 0, failStop: false };
+  const opencode = { busy: false, answer: undefined as string | undefined, starts: 0, stops: 0, failStop: false };
   /** What each skills sync sent, and the order skill syncs and T3 starts happened in. */
   const synced: { skills: { name: string; files?: unknown[] }[]; instructions: { agent: string; text: string }[] }[] = [];
   const order: string[] = [];
@@ -138,6 +138,10 @@ function setup(skillRoots?: string[]) {
   };
   /** Does what a program `prepareVm` or `writeCredentials` sends does to the files, and reports as `prepareVm` reads it. */
   const runProgram = (program: string) => {
+    if (program.includes("Starting OpenCode") || program.includes("opencode/server.log")) {
+      opencode.starts++;
+      return ok("up");
+    }
     // OpenCode's stop script.
     if (program.includes("pkill -KILL")) {
       if (opencode.failStop) return failed;
@@ -1013,6 +1017,24 @@ describe("idle sleep", () => {
     expect(events).toEqual(["create", "wake"]);
     await hub.sweep(first + 24 * 60 * 60_000);
     expect(events).toEqual(["create", "wake", "sleep"]);
+  });
+
+  test("persists the next OpenCode timer before sleep and starts OpenCode on the scheduled wake", async () => {
+    const { fleet, hub, store, events, opencode } = idleFleet();
+    const vm = await fleet.create();
+    await fleet.ensure(vm.id);
+    const due = later() + 600_000;
+    opencode.answer = "idle " + due;
+    await hub.sweep(later());
+    expect(store.snapshot(vm.id, "opencode_due")).toBe(due);
+    expect(events).toEqual(["create", "wake", "sleep"]);
+    await hub.sweep(due - 180_000);
+    expect(events).toHaveLength(3);
+    await hub.sweep(due - 90_000);
+    await until(() => store.snapshot(vm.id, "opencode_due") === null);
+    expect(events).toContain("wake");
+    expect(store.vm(vm.id)?.state).toBe("ready");
+    expect(opencode.starts).toBe(1);
   });
 
   test("is dropped when the VM started work while transcripts were being saved", async () => {

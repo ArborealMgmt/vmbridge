@@ -1,0 +1,80 @@
+import { createHash, createHmac, timingSafeEqual } from "node:crypto";
+import type { Store } from "../store.ts";
+import { worktreeName } from "../vm/opencode.ts";
+
+export type Worktree = { vmId: string; name: string };
+export const sessionSeconds = 400 * 24 * 60 * 60;
+
+const digest = (text: string) => createHash("sha256").update(text).digest();
+const same = (given: string, expected: string) => timingSafeEqual(digest(given), digest(expected));
+
+function sign(password: string, payload: string) {
+  return createHmac("sha256", password)
+    .update("vmbridge-opencode-session-v1:" + payload)
+    .digest("base64url");
+}
+
+// A stock client can lose the entire path when it builds an absolute API URL. Keep its target in the
+// credential, including across bridge restarts. Rotating the project password invalidates all sessions.
+export function issueSession(password: string, projectId: string, worktree: Worktree | null) {
+  const expires = Date.now() + sessionSeconds * 1000;
+  const payload = Buffer.from(JSON.stringify({ projectId, worktree, expires })).toString("base64url");
+  return `vmb1.${payload}.${sign(password, payload)}`;
+}
+
+export function authenticate(store: Store, projectId: string | null, credential: string) {
+  if (!credential.startsWith("vmb1.")) {
+    const matches = (id: string) => {
+      const password = store.openCodePassword(id);
+      return password !== null && same(credential, password);
+    };
+    if (projectId !== null) return matches(projectId) ? { projectId, worktree: null } : null;
+    const id = store.projects().find((row) => matches(row.id))?.id;
+    return id ? { projectId: id, worktree: null } : null;
+  }
+
+  const [, payload, mac, extra] = credential.split(".");
+  if (!payload || !mac || extra !== undefined || payload.length > 1024) return null;
+  try {
+    const data = JSON.parse(Buffer.from(payload, "base64url").toString()) as { projectId: string; worktree: Worktree | null; expires: number };
+    if (typeof data.projectId !== "string" || (projectId !== null && data.projectId !== projectId)) return null;
+    const password = store.openCodePassword(data.projectId);
+    if (!password || !same(sign(password, payload), mac) || data.expires <= Date.now()) return null;
+    if (data.worktree && !worktreeName.test(data.worktree.name)) return null;
+    return data;
+  } catch {
+    return null;
+  }
+}
+
+export const cookieName = (url: URL) => "vmb_opencode" + (url.port ? "_" + url.port : "");
+
+export function sessionCookie(request: Request, url: URL) {
+  const key = cookieName(url) + "=";
+  return request.headers
+    .get("cookie")
+    ?.split(";")
+    .map((item) => item.trim())
+    .find((item) => item.startsWith(key))
+    ?.slice(key.length);
+}
+
+// Validate the public origin here. OpenCode sees a provider preview host instead of the browser's host.
+export function allowedOrigin(request: Request, url: URL) {
+  const origin = request.headers.get("origin");
+  if (!origin || origin === url.origin) return true;
+  return (
+    /^https:\/\/([a-z0-9-]+\.)*opencode\.ai$/.test(origin) ||
+    /^http:\/\/(localhost|127\.0\.0\.1):\d+$/.test(origin) ||
+    ["oc://renderer", "tauri://localhost", "http://tauri.localhost", "https://tauri.localhost"].includes(origin)
+  );
+}
+
+// A wildcard DNS entry is optional. Project IDs can contain characters that are not legal in DNS labels.
+export function projectHost(id: string, domain: string) {
+  return `oc-${digest(id).toString("hex").slice(0, 24)}.${domain.toLowerCase()}`;
+}
+
+export function dedicatedHost(url: URL, domain?: string) {
+  return !!domain && url.hostname.endsWith("." + domain.toLowerCase());
+}

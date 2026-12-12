@@ -1490,10 +1490,22 @@ export class Hub extends EventEmitter<HubEvents> {
     for (const vm of this.store.vms()) {
       // Automations need their VM awake to run. One that came due since the VM slept, as while VM Bridge was stopped,
       // also wakes it: T3 then runs it or moves it on.
-      const next = this.nextRun(vm.id);
-      if (vm.state === "sleeping" && next !== null && now >= next - scheduleLeadMs && (vm.lastSleptAt ?? 0) < next && !this.budget?.refusal()) {
-        this.traffic.record({ kind: "system", operation: "Waking VM for an automation", vmId: vm.id });
-        void this.fleet.ensure(vm.id).catch(() => {});
+      const due = (at: number | null) => at !== null && now >= at - scheduleLeadMs && (vm.lastSleptAt ?? 0) < at;
+      const openCode = this.store.snapshot<number>(vm.id, "opencode_due");
+      const needsOpenCode = due(openCode);
+      const wake = vm.state === "sleeping" && (needsOpenCode || due(this.nextRun(vm.id)));
+      const start = needsOpenCode && (vm.state === "ready" || vm.state === "busy");
+      if ((wake || start) && !this.budget?.refusal()) {
+        if (vm.state === "sleeping") this.traffic.record({ kind: "system", operation: "Waking VM for an automation", vmId: vm.id });
+        // Another client may have woken T3 already. Start OpenCode too and let it run the timer exactly once.
+        void this.fleet
+          .ensure(vm.id)
+          .then(async () => {
+            if (!needsOpenCode) return;
+            await this.fleet.opencode(vm.id);
+            if (this.store.snapshot<number>(vm.id, "opencode_due") === openCode) this.store.saveSnapshot(vm.id, "opencode_due", null);
+          })
+          .catch(() => {});
       }
       // Failed while it may still run, with no connection to tell whether anything does: it sleeps once idle as long. One
       // waiting for its provider to have a machine for it is not running, and the fleet keeps trying to bring it back.

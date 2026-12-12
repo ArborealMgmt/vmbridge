@@ -3,7 +3,7 @@ import type { Preview } from "@opencoredev/sandbox-sdk";
 import type { Box } from "../providers/index.ts";
 import type { OpenSocket } from "../runtime.ts";
 import { previewTarget } from "./backend.ts";
-import { installOpenCodeCli, openCodeCli, openCodeDir, put, quote, root, runProgram, writes } from "./runtime.ts";
+import { installOpenCodeCli, openCodeCli, openCodeCliVersion, openCodeDir, put, quote, root, runProgram, writes } from "./runtime.ts";
 
 export const opencodePort = 4096;
 const dir = openCodeDir;
@@ -224,8 +224,8 @@ exec ${openCodeCli} serve --hostname 0.0.0.0 --port ${opencodePort}
 /**
  * Asks the server on the VM itself, so it needs no preview: prints busy or idle, refused when it has another password,
  * old when it answers but is not OpenCode 2, down when nothing listens, or unknown when a request failed another way,
- * such as timing out or a server error. Only old makes OpenCode's start replace the server, so a 2.x server that fails
- * to answer once must not read as old: its agents may be running.
+ * such as timing out or a server error. A different 2.x release is upgraded only when idle. The activity
+ * check also returns the next scheduled run so the bridge can wake the VM in time.
  */
 const probeScript = `const auth="Basic "+Buffer.from("opencode:"+require("fs").readFileSync(process.argv[1],"utf8")).toString("base64");
 const ask=(path)=>fetch("http://127.0.0.1:${opencodePort}"+path,{headers:{authorization:auth},signal:AbortSignal.timeout(10000)});
@@ -241,8 +241,25 @@ if(!String(info?.version).startsWith("2."))return "old";
 try{r=await ask("/api/session/active")}catch{return "unknown"}
 if(!r.ok)return "status "+r.status;
 const active=await json(r);
-return active?(Object.keys(active.data??{}).length?"busy":"idle"):"unknown";
-})().then((s)=>process.stdout.write(s))`;
+if(!active?.data)return "unknown";
+const outdated=info.version!=="${openCodeCliVersion}";
+if(Object.keys(active.data).length)return outdated?"deferred":"busy";
+if(!outdated && !process.argv[2])return "idle";
+const list=async(path)=>{
+  const response=await ask(path);
+  if(response.status===403 && path==="/api/experimental/automation")return [];
+  if(response.status===404 && outdated)return [];
+  if(!response.ok)throw Error();
+  return (await response.json()).data;
+};
+const [timers,jobs,shells]=await Promise.all(["/api/experimental/automation","/api/experimental/job","/api/shell"].map(list));
+const enabled=timers.filter(t=>t.status==="active");
+if(jobs.some(j=>j.status==="running") || shells.some(s=>s.status==="running") ||
+   timers.some(t=>t.running) || enabled.some(t=>t.trigger?.type==="event"))return outdated?"deferred":"busy";
+const next=Math.min(...enabled.map(t=>t.nextDueAt).filter(Number.isFinite));
+if(outdated && !process.argv[2])return "upgrade";
+return Number.isFinite(next)?"idle "+next:"idle";
+})().catch(()=>"unknown").then((s)=>process.stdout.write(s))`;
 const probe = `node -e ${quote(probeScript)} ${passwordPath}`;
 
 // Five times a second for two minutes: a probe is one short request to the VM itself.
@@ -266,17 +283,11 @@ for _ in $(seq 10); do [ "$(${probe})" = down ] && exit 0; sleep 0.2; done
 echo "VM Bridge could not stop OpenCode on the VM." >&2
 exit 1`;
 
-export class NoOpenCodeKey extends Error {
-  constructor() {
-    super("Add an OpenCode key in VM Bridge to use OpenCode.");
-  }
-}
-
 /**
  * Starts OpenCode in `cwd` unless it answers already, installing it first if the VM lacks it, in one program: on a
  * provider such as Boat each program is several requests. A server that answers with another password, is OpenCode 1,
- * or fails three checks in a row is replaced: one slow or failed answer must not end agents running there. It runs in its own session, so it outlives the program, and its group is
- * what `stopOpenCode` ends.
+ * or runs a different version while idle is replaced. An uncertain activity check never stops it. It runs in its
+ * own session so it outlives the program. Returns true when an upgrade must wait for active work to finish.
  */
 export async function startOpenCode(box: Box, password: string, cwd: string, detail: (text: string) => void = () => {}) {
   detail("Starting OpenCode on the VM");
@@ -289,11 +300,10 @@ export async function startOpenCode(box: Box, password: string, cwd: string, det
         put,
         writes({ [passwordPath]: password, [startPath]: startScript }),
         `. ${root}/env`,
-        `[ -n "\${OPENCODE_API_KEY:-}" ] || { echo nokey; exit 0; }`,
         installOpenCodeCli,
         `state="$(${probe})"; for _ in 1 2; do [ "$state" = unknown ] || break; sleep 1; state="$(${probe})"; done`,
         // In a subshell, as it exits once nothing listens.
-        `case "$state" in idle|busy) echo up; exit 0 ;; down) ;; *) (\n${stopScript}\n) ;; esac`,
+        `case "$state" in idle|busy) echo up; exit 0 ;; deferred) echo deferred; exit 0 ;; unknown|status*) echo "Could not check OpenCode activity." >&2; exit 1 ;; down) ;; *) (\n${stopScript}\n) ;; esac`,
         `setsid nohup bash -c 'echo $$ > ${pidPath}; exec bash ${startPath} "$1"' _ ${quote(cwd)} > ${dir}/server.log 2>&1 < /dev/null &`,
         waitScript.replace(/exit 0 ;;/, "echo up; exit 0 ;;"),
       ].join("\n"),
@@ -301,11 +311,11 @@ export async function startOpenCode(box: Box, password: string, cwd: string, det
       10 * 60_000,
     )
   ).trim();
-  if (state === "nokey") throw new NoOpenCodeKey();
+  return state === "deferred";
 }
 
 async function probeState(box: Box) {
-  const answer = await box.run(`[ -f ${passwordPath} ] && . ${root}/env && ${probe} || echo down`, { timeoutMs: 20_000 });
+  const answer = await box.run(`[ -f ${passwordPath} ] && . ${root}/env && ${probe} activity || echo down`, { timeoutMs: 20_000 });
   return answer.stdout.trim();
 }
 
@@ -315,8 +325,15 @@ async function probeState(box: Box) {
  * password, or OpenCode 1, counts as idle: no client reaches its agents through VM Bridge, and the next request
  * replaces it.
  */
-export async function openCodeBusy(box: Box) {
-  return !["idle", "down", "refused", "old"].includes(await probeState(box));
+export async function openCodeBusy(box: Box, schedule?: (at: number | null) => void) {
+  const state = await probeState(box);
+  if (state === "idle" || state.startsWith("idle ")) {
+    const at = state === "idle" ? null : Number(state.slice(5));
+    if (at !== null && !Number.isFinite(at)) return true;
+    schedule?.(at);
+    return at !== null && at <= Date.now() + 120_000;
+  }
+  return !["down", "refused", "old"].includes(state);
 }
 
 /**
@@ -336,25 +353,26 @@ export class OpenCodeServer {
     private readonly preview: Preview,
     private readonly password: string,
     private readonly openSocket: OpenSocket,
+    private readonly recheckAt = Infinity,
   ) {}
 
   /** A preview with an expiry stops working then, so a new one is fetched a minute before. */
   get expiring() {
-    return this.preview.expiresAt !== undefined && this.preview.expiresAt - Date.now() < 60_000;
+    return Date.now() >= this.recheckAt || (this.preview.expiresAt !== undefined && this.preview.expiresAt - Date.now() < 60_000);
   }
 
-  private headers(extra?: Headers) {
+  private headers(extra?: Headers, authenticate = true) {
     const headers = new Headers(extra);
     for (const [name, value] of Object.entries(this.preview.headers ?? {})) headers.set(name, value);
-    headers.set("authorization", `Basic ${btoa(`opencode:${this.password}`)}`);
+    if (authenticate) headers.set("authorization", `Basic ${btoa(`opencode:${this.password}`)}`);
     return headers;
   }
 
   /** `path` carries its query. */
-  async fetch(path: string, init: RequestInit & { headers: Headers }): Promise<Response> {
+  async fetch(path: string, init: RequestInit & { headers: Headers }, authenticate = true): Promise<Response> {
     try {
       // A redirect could carry the password to another origin.
-      return await fetch(previewTarget(this.preview, path), { ...init, headers: this.headers(init.headers), redirect: "error" });
+      return await fetch(previewTarget(this.preview, path), { ...init, headers: this.headers(init.headers, authenticate), redirect: "error" });
     } catch {
       // Fetch errors can include the preview URL, which may hold credentials.
       throw new OpenCodeUnreachable(`OpenCode on VM ${this.vmId} did not answer.`);
@@ -370,22 +388,29 @@ export class OpenCodeServer {
     return response.status === 404 ? false : null;
   }
 
-  /** Whether OpenCode 2 runs here with this password. `/api/info` is new in 2, so OpenCode 1 does not answer it. */
+  /** Reuse only the pinned version. The startup probe defers upgrades while work is active. */
   async answers() {
     try {
       const response = await this.fetch("/api/info", { headers: new Headers(), signal: AbortSignal.timeout(5000) });
-      await response.body?.cancel();
-      return response.ok;
+      return response.ok && ((await response.json()) as { version?: string }).version === openCodeCliVersion;
     } catch {
       return false;
     }
   }
 
-  async socket(path: string, timeoutMs = 15_000): Promise<WebSocket> {
+  async socket(path: string, browser?: Headers, authenticate = true): Promise<WebSocket> {
     const url = previewTarget(this.preview, path);
     url.protocol = url.protocol === "https:" ? "wss:" : "ws:";
     try {
-      return await this.openSocket(url, Object.fromEntries(this.headers()), timeoutMs);
+      const headers = this.headers(undefined, authenticate);
+      if (browser) {
+        for (const suffix of ["ticket", "session", "connection", "protocol"]) {
+          const key = "x-opencode-browser-" + suffix;
+          const value = browser.get(key);
+          if (value) headers.set(key, value);
+        }
+      }
+      return await this.openSocket(url, Object.fromEntries(headers), 15_000);
     } catch {
       throw new OpenCodeUnreachable(`Cannot open an OpenCode socket on VM ${this.vmId}.`);
     }

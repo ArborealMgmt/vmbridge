@@ -120,6 +120,7 @@ export async function start(options: StartOptions = {}) {
     db,
     key: (create) => localKey(dir, create),
     passwords: bunPasswords,
+    openCodeDomain: process.env.VMBRIDGE_OPENCODE_DOMAIN,
     openSocket,
     resolve: async (hostname) => (await Bun.dns.lookup(hostname)).map((entry) => entry.address),
     machine: bunMachine(dir),
@@ -179,7 +180,6 @@ export async function start(options: StartOptions = {}) {
       development,
       routes: {
         ...dashboard.routes,
-        "/": new Response(null, { status: 302, headers: { location: "/dashboard" } }),
       },
       fetch(request, server) {
         if (stopping) return new Response("VM Bridge is stopping", { status: 503, headers: { "retry-after": "1" } });
@@ -187,16 +187,9 @@ export async function start(options: StartOptions = {}) {
         // A body without a length (chunked) could otherwise grow to the upload limit. OpenCode's go to the VM as they
         // arrive, and its prompts can carry files.
         const length = request.headers.get("content-length");
-        const opencodeRequest = isOpenCodeRequest(request);
+        const opencodeRequest = isOpenCodeRequest(request, opencode.domain);
         if (request.body && !path.startsWith(uploadPrefix) && !opencodeRequest && (length === null || !(Number(length) <= 2 * 1024 * 1024))) {
           return new Response("Request body too large", { status: 413 });
-        }
-        // Routes match exactly, so /dashboard/ would miss. The browser keeps the fragment (onboarding's #code=) across the redirect.
-        if (path.startsWith("/dashboard/") && path.endsWith("/")) {
-          return new Response(null, { status: 302, headers: { location: `${path.replace(/\/+$/, "")}${search}` } });
-        }
-        if (path.startsWith("/admin/api/")) {
-          return admin.fetch(request, requestOrigin(request, server.requestIP(request)?.address, viaTunnel)).then(withSecurityHeaders);
         }
         const relay = (upgrade: Request, viewer: Viewer) => (server.upgrade(upgrade, { data: { viewer } }) ? undefined : null);
         // Before T3's paths: `opencode api` asks for /api/ paths at the root.
@@ -204,6 +197,14 @@ export async function start(options: StartOptions = {}) {
           // A request can wait for its VM to wake for longer than the 60 seconds above (see OpenCodeGateway).
           server.timeout(request, 100);
           return opencode.fetch(request, relay);
+        }
+        if (path === "/") return new Response(null, { status: 302, headers: { location: "/dashboard" } });
+        // Routes match exactly, so /dashboard/ would miss. The browser keeps the fragment (onboarding's #code=) across the redirect.
+        if (path.startsWith("/dashboard/") && path.endsWith("/")) {
+          return new Response(null, { status: 302, headers: { location: `${path.replace(/\/+$/, "")}${search}` } });
+        }
+        if (path.startsWith("/admin/api/")) {
+          return admin.fetch(request, requestOrigin(request, server.requestIP(request)?.address, viaTunnel)).then(withSecurityHeaders);
         }
         if (isT3Path(path)) {
           return gateway.fetch(request, (upgrade, data) => (server.upgrade(upgrade, { data }) ? undefined : null), relay).then((response) => gzipJson(request, response));
