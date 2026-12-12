@@ -324,6 +324,20 @@ describe("OpenCode gateway", () => {
     expect((await send(gateway, "/api/info", { headers: { authorization: basic("other-pass") } })).status).toBe(401);
   });
 
+  test("invalid dedicated domains fall back to shared project URLs", () => {
+    for (const domain of ["*.oc.example.com", "bad..example", "-bad.example", "oc.example:444", "oc.example/foo", "a".repeat(64) + ".test"]) {
+      expect(setup({ domain }).gateway.domain).toBeUndefined();
+    }
+    expect(setup({ domain: "Bücher.Example." }).gateway.domain).toBe("xn--bcher-kva.example");
+  });
+
+  test("a stale OpenCode cookie does not claim T3 session discovery", () => {
+    const session = new Request("https://bridge.test/api/auth/session", { headers: { cookie: "vmb_opencode=stale" } });
+    expect(matchOpenCodeRequest(session)).toBeNull();
+    expect(matchOpenCodeRequest(new Request("https://bridge.test/api/session", { headers: session.headers }))).not.toBeNull();
+    expect(matchOpenCodeRequest(new Request("https://oc-test.oc.example/api/auth/session", { headers: session.headers }), "oc.example")).not.toBeNull();
+  });
+
   test("the T3 browser keeps its root preflights", () => {
     for (const path of ["/api/auth/session", "/api/auth/websocket-ticket/rpc"]) {
       const request = new Request("https://bridge.test" + path, {
@@ -440,6 +454,7 @@ describe("OpenCode gateway", () => {
 
   test("a private space subscription splits from a shared event stream before the POST", async () => {
     const feeds = new Map<string, ReadableStreamDefaultController<Uint8Array>>();
+    const welcomed = Promise.withResolvers<void>();
     const pending = Promise.withResolvers<void>();
     const aborted = Promise.withResolvers<void>();
     const frame = (type: string, stream: string) => new TextEncoder().encode("data: " + JSON.stringify({ type, data: { stream } }) + "\n\n");
@@ -463,6 +478,7 @@ describe("OpenCode gateway", () => {
                 return;
               }
               controller.enqueue(frame("server.connected", name));
+              if (name === "source-1") welcomed.resolve();
             },
           }),
           { headers: { "content-type": "text/event-stream" } },
@@ -483,26 +499,47 @@ describe("OpenCode gateway", () => {
       const second = await listen();
       expect(second.stream).not.toBe(first.stream);
       expect(feeds.size).toBe(1);
-      const reply = await send(gateway, "/api/experimental/space/subscribe", {
+      const shared = feeds.get("source-0")!;
+      shared.enqueue(new TextEncoder().encode("data: "));
+      expect(await first.read(": ")).toBe("data: ");
+      const subscribing = send(gateway, "/api/experimental/space/subscribe", {
         method: "POST",
         headers,
         body: JSON.stringify({ stream: first.stream, spaces: [{ space: "one" }] }),
       });
+      await welcomed.promise;
+      await Bun.sleep(25);
+      shared.enqueue(new TextEncoder().encode('{"type":"public"}\n\n'));
+      expect(await first.read("\n\n")).toContain("public");
+      expect(await second.read("\n\n")).toContain("public");
+      const reply = await subscribing;
       expect(await reply.json()).toEqual({ stream: "source-1" });
       expect(await first.read("\n\n")).toContain("private");
       await first.reader.cancel();
       feeds.get("source-0")!.enqueue(frame("public", "source-0"));
       expect(await second.read("\n\n")).toContain("public");
       const third = await listen();
-      const separating = send(gateway, "/api/experimental/space/subscribe", {
-        method: "POST",
-        headers,
-        body: JSON.stringify({ stream: third.stream, spaces: [{ space: "two" }] }),
-      });
+      const subscribe = (signal: AbortSignal) =>
+        send(gateway, "/api/experimental/space/subscribe", {
+          method: "POST",
+          signal,
+          headers,
+          body: JSON.stringify({ stream: third.stream, spaces: [{ space: "two" }] }),
+        });
+      const one = new AbortController();
+      const two = new AbortController();
+      const separating = subscribe(one.signal);
+      const concurrent = subscribe(two.signal);
       await pending.promise;
-      await third.reader.cancel();
+      one.abort();
+      expect((await separating).status).toBe(499);
+      two.abort();
       expect(await Promise.race([aborted.promise.then(() => true), Bun.sleep(500).then(() => false)])).toBe(true);
-      expect((await separating).status).toBe(503);
+      expect((await concurrent).status).toBe(499);
+      expect(feeds.size).toBe(3);
+      shared.enqueue(frame("still-shared", "source-0"));
+      expect(await third.read("\n\n")).toContain("still-shared");
+      await third.reader.cancel();
       await second.reader.cancel();
     } finally {
       gateway.disconnect("p1");
@@ -985,29 +1022,33 @@ describe("OpenCode gateway", () => {
 
   test("an expiring session ends its open SSE and WebSocket without rotating the project password", async () => {
     const { gateway } = setup();
-    const clock = spyOn(Date, "now").mockReturnValue(Date.now() - sessionSeconds * 1000 + 300);
+    const now = Date.now();
+    const clock = spyOn(Date, "now").mockReturnValue(now - sessionSeconds * 1000 + 100);
     const session = issueSession(projectPassword, "p1", null);
-    clock.mockRestore();
-    const authorization = basic(session);
-    const opened = Promise.withResolvers<void>();
-    const closed = Promise.withResolvers<void>();
-    await gateway.fetch(new Request("http://bridge.test/api/socket", { headers: { authorization, upgrade: "websocket" } }), (_request, viewer) => {
-      viewer.opened({ send: () => opened.resolve(), close: () => closed.resolve() });
-      return undefined;
-    });
-    await opened.promise;
-    const events = await send(gateway, "/api/event?hold", { headers: { authorization } });
-    const reader = events.body!.getReader();
+    clock.mockReturnValue(now);
     try {
-      expect((await reader.read()).done).toBe(false);
+      const authorization = basic(session);
+      const opened = Promise.withResolvers<void>();
+      const closed = Promise.withResolvers<void>();
+      await gateway.fetch(new Request("http://bridge.test/api/socket", { headers: { authorization, upgrade: "websocket" } }), (_request, viewer) => {
+        viewer.opened({ send: () => opened.resolve(), close: () => closed.resolve() });
+        return undefined;
+      });
+      await opened.promise;
+      const events = await send(gateway, "/api/event?hold", { headers: { authorization } });
+      expect(events.status).toBe(200);
+      expect(events.headers.get("content-type")).toBe("text/event-stream");
+      const reader = events.body!.getReader();
+      expect(await readThrough(reader)("\n\n")).toContain("server.connected");
+      clock.mockReturnValue(now + 101);
       const drained = (async () => {
         while (!(await reader.read()).done) continue;
       })();
       expect(await Promise.race([Promise.all([closed.promise, drained]).then(() => true), Bun.sleep(1000).then(() => false)])).toBe(true);
       expect((await send(gateway, "/api/info", { headers: { authorization: basic(projectPassword) } })).status).toBe(200);
     } finally {
+      clock.mockRestore();
       gateway.disconnect("p1");
-      await reader.cancel();
     }
   });
 

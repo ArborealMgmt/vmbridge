@@ -124,6 +124,7 @@ export class Hub extends EventEmitter<HubEvents> {
   private readonly replaying = new Map<string, Promise<void>>();
   private readonly configs: Map<string, ServerConfig>;
   private readonly schedules: Map<string, ScheduledTasks>;
+  private readonly scheduledStarts = new Map<string, { at: number; failures: number; running: boolean }>();
   private readonly setupProgress = new Map<string, Wire>();
   /** The agent feedback mode each connected VM's T3 last reported or was sent. */
   private readonly feedbackModes = new Map<string, unknown>();
@@ -403,6 +404,7 @@ export class Hub extends EventEmitter<HubEvents> {
     if (config && this.configs.size === 1) this.settings.set("fallbackConfig", { vmId, config });
     else this.configs.delete(vmId);
     this.schedules.delete(vmId);
+    this.scheduledStarts.delete(vmId);
     this.feedbackModes.delete(vmId);
     this.wakeNotices.delete(vmId);
     this.bump();
@@ -1492,7 +1494,11 @@ export class Hub extends EventEmitter<HubEvents> {
       // also wakes it: T3 then runs it or moves it on.
       const due = (at: number | null) => at !== null && now >= at - scheduleLeadMs && (vm.lastSleptAt ?? 0) < at;
       const openCode = this.store.snapshot<number>(vm.id, "opencode_due");
-      const needsOpenCode = due(openCode);
+      // A pending timer can pass while the provider is confirming sleep. Only a successful
+      // start or a new schedule consumes it. A failed start gets two more sweeps to recover.
+      const attempt = this.scheduledStarts.get(vm.id);
+      if (attempt && attempt.at !== openCode) this.scheduledStarts.delete(vm.id);
+      const needsOpenCode = openCode !== null && now >= openCode - scheduleLeadMs && (attempt?.at !== openCode || (!attempt.running && attempt.failures < 3));
       const wake = vm.state === "sleeping" && (needsOpenCode || due(this.nextRun(vm.id)));
       const retry = vm.state === "error" && !this.fleet.waitingForMachine(vm.id);
       const start = needsOpenCode && (vm.state === "ready" || vm.state === "busy" || retry);
@@ -1500,13 +1506,20 @@ export class Hub extends EventEmitter<HubEvents> {
         if (vm.state === "sleeping") this.traffic.record({ kind: "system", operation: "Waking VM for an automation", vmId: vm.id });
         // machine starts T3 too, but a slow or failed T3 connection must not block OpenCode.
         if (needsOpenCode) {
+          const current = attempt?.at === openCode ? attempt : { at: openCode, failures: 0, running: false };
+          current.running = true;
+          this.scheduledStarts.set(vm.id, current);
           void this.fleet
             .machine(vm.id)
             .then(() => this.fleet.opencode(vm.id))
             .then(() => {
               if (this.store.snapshot<number>(vm.id, "opencode_due") === openCode) this.store.saveSnapshot(vm.id, "opencode_due", null);
+              if (this.scheduledStarts.get(vm.id) === current) this.scheduledStarts.delete(vm.id);
             })
-            .catch(() => {});
+            .catch(() => {
+              current.running = false;
+              current.failures++;
+            });
           continue;
         }
         void this.fleet.ensure(vm.id).catch(() => {});

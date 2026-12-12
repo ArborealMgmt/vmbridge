@@ -7,6 +7,7 @@ import { openBridge, type Bridge } from "../bridge.ts";
 import { keyFromText, keyVariable } from "../encryption.ts";
 import { message } from "../fleet.ts";
 import type { Upgrade } from "../gateway/http.ts";
+import { dedicatedHost } from "../gateway/opencode-auth.ts";
 import { matchOpenCodeRequest } from "../gateway/opencode.ts";
 import { bridgeJobs } from "../jobs.ts";
 import { releaseCheck } from "../release.ts";
@@ -115,14 +116,15 @@ export class BridgeObject extends DurableObject<Env> {
     if (!running) return setupPage(this.failure ? [this.failure] : secretProblems(this.env));
     const url = new URL(request.url);
     const { settings, watch, opencode } = running.bridge;
+    // A dedicated project hostname must never replace the shared address used for watch links.
+    if (settings.get("workerOrigin") !== url.origin && !dedicatedHost(url, opencode.domain)) {
+      settings.set("workerOrigin", url.origin);
+      void watch.refresh();
+    }
     const repeated = opencode.repeat(request);
     if (repeated) return repeated;
     const matched = matchOpenCodeRequest(request, opencode.domain, url);
     if (matched) return (await opencode.fetch(request, running.watchUpgrade, matched)) ?? new Response("Not found", { status: 404 });
-    if (settings.get("workerOrigin") !== url.origin) {
-      settings.set("workerOrigin", url.origin);
-      void watch.refresh();
-    }
     if (isWatchPath(url.pathname)) return (await watch.fetch(request, running.watchUpgrade)) ?? new Response("Not found", { status: 404 });
     if (url.pathname.startsWith("/admin/api/")) {
       // Cloudflare sets cf-connecting-ip itself, replacing any a client sent.

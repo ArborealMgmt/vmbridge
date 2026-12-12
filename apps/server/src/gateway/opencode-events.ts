@@ -105,3 +105,54 @@ export class EventFeed {
     for (const reader of this.members) reader.send(bytes);
   }
 }
+
+/** Concurrent subscription POSTs can share one handoff. Their cancellation is independent of the SSE reader. */
+export function splitFeed(previous: EventFeed, next: EventFeed, reader: Subscriber, finish: (feed?: EventFeed) => void) {
+  const waiting = new Set<(ok: boolean) => void>();
+  let ready = false;
+  const settle = (ok: boolean) => {
+    if (!waiting.size) return;
+    finish(ok ? next : undefined);
+    if (ok) {
+      previous.leave(reader);
+      void next.join(reader);
+    }
+    next.leave(handoff);
+    for (const resolve of waiting) resolve(ok);
+  };
+  const cancel = () => settle(false);
+  const check = () => {
+    if (ready && previous.complete && next.complete) settle(true);
+  };
+  const handoff: Subscriber = {
+    connected() {
+      ready = true;
+      // Let the feed relay any bytes already following the welcome before changing its readers.
+      queueMicrotask(check);
+    },
+    send() {
+      if (next.complete) queueMicrotask(check);
+    },
+    ended: cancel,
+  };
+  void next.join(handoff);
+  return {
+    check,
+    cancel,
+    wait(signal: AbortSignal) {
+      return new Promise<boolean>((resolve) => {
+        const done = (ok: boolean) => {
+          signal.removeEventListener("abort", abort);
+          waiting.delete(done);
+          resolve(ok);
+        };
+        const abort = () => {
+          if (waiting.size === 1) cancel();
+          else done(false);
+        };
+        waiting.add(done);
+        signal.addEventListener("abort", abort, { once: true });
+      });
+    },
+  };
+}

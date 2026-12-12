@@ -10,8 +10,19 @@ import { openCodeCliVersion } from "../vm/runtime.ts";
 import { OpenCodeUnreachable, worktreeName, worktreePath, type OpenCodeServer } from "../vm/opencode.ts";
 import type { WatchUpgrade } from "../watch/watch.ts";
 import { previewRelay } from "./preview.ts";
-import { allowedOrigin, authenticate, cookieName, dedicatedHost, issueSession, projectHost, sessionCookie, sessionSeconds, type Worktree } from "./opencode-auth.ts";
-import { EventFeed, type Subscriber } from "./opencode-events.ts";
+import {
+  allowedOrigin,
+  authenticate,
+  cookieName,
+  dedicatedHost,
+  issueSession,
+  openCodeDomain,
+  projectHost,
+  sessionCookie,
+  sessionSeconds,
+  type Worktree,
+} from "./opencode-auth.ts";
+import { EventFeed, splitFeed, type Subscriber } from "./opencode-events.ts";
 import { githubName } from "./repos.ts";
 
 /**
@@ -185,6 +196,8 @@ export function matchOpenCodeRequest(request: Request, domain?: string, url = ne
       return allowedOrigin(request, url) ? { url, explicit } : null;
     }
   }
+  // T3 discovers its session without a bearer, even in a browser that also used OpenCode.
+  if (path === "/api/auth/session") return null;
   return (atRoot(path) || webPath(path)) && sessionCookie(request, url) ? { url, explicit: givenPassword(request, url) } : null;
 }
 
@@ -240,7 +253,7 @@ interface HeldStream {
   spaces: Set<string>;
   /** Resolves once the stream gets the VM's events, or has closed because it could not. */
   attach(server: OpenCodeServer): Promise<void>;
-  isolate(server: OpenCodeServer): Promise<boolean>;
+  isolate(server: OpenCodeServer, signal: AbortSignal): Promise<boolean>;
   close(): void;
 }
 
@@ -342,6 +355,7 @@ export class OpenCodeGateway {
      */
     private readonly wakeWaitMs = 90_000,
   ) {
+    this.domain = openCodeDomain(domain);
     // Another client can wake T3 while subscribers are waiting. Reattach at readiness, without
     // making subscribers wait for the next heartbeat or waking any VM for a stream alone.
     fleet.on("prepared", (vmId) => {
@@ -890,7 +904,9 @@ export class OpenCodeGateway {
     const streams = this.connections.get(projectId)?.streams;
     const stream = body?.stream && streams && [...streams].find((item) => item.vmId === vmId && item.clientId === body.stream);
     if (!stream || !body || !Array.isArray(body.spaces)) return problem(400, "Unknown event stream");
-    if (!(await stream.isolate(server)) || !stream.upstreamId || access.aborted) return tryAgain("The event stream is connecting.");
+    const ready = await stream.isolate(server, request.signal);
+    if (request.signal.aborted) return problem(499, "The client stopped waiting.");
+    if (!ready || !stream.upstreamId || access.aborted) return tryAgain("The event stream is connecting.");
     const mapped = new Request(request, { body: JSON.stringify({ ...body, stream: stream.upstreamId }) });
     const response = await this.forward(mapped, projectId, server, path, seen);
     if (response.ok) {
@@ -913,7 +929,7 @@ export class OpenCodeGateway {
     let controller: ReadableStreamDefaultController<Uint8Array> | undefined;
     let closed = false;
     let upstream: EventFeed | null = null;
-    let cancelHandoff: (() => void) | undefined;
+    let separating: ReturnType<typeof splitFeed> | undefined;
     const streams = this.connectionsFor(projectId).streams;
     const wait = () => {
       let waiting = this.waiting.get(vmId);
@@ -943,7 +959,7 @@ export class OpenCodeGateway {
       closed = true;
       cancelExpiry?.();
       clearInterval(heartbeat);
-      cancelHandoff?.();
+      separating?.cancel();
       upstream?.leave(reader);
       streams.delete(stream);
       unqueue();
@@ -954,7 +970,10 @@ export class OpenCodeGateway {
     };
     const key = path === "/api/event" ? this.readKey(request) : undefined;
     const reader: Subscriber = {
-      send,
+      send(bytes) {
+        send(bytes);
+        separating?.check();
+      },
       connected(event) {
         stream.upstreamId = event.data?.stream;
         unqueue();
@@ -970,6 +989,7 @@ export class OpenCodeGateway {
         toast = null;
       },
       ended(asleep) {
+        separating?.cancel();
         upstream = null;
         stream.upstreamId = undefined;
         if (!asleep) close();
@@ -995,37 +1015,16 @@ export class OpenCodeGateway {
     };
     // Do not forward a private subscription to a shared feed. Keep receiving live events until
     // the new handshake arrives, then switch at a frame boundary before sending the POST.
-    let separating: Promise<boolean> | undefined;
-    const isolate = async (server: OpenCodeServer) => {
-      if (separating) return separating;
-      const previous = upstream;
-      if (!previous || !stream.upstreamId) return false;
-      if (previous.claim()) return true;
-      const next = connect(server, false);
-      const handoff: Subscriber = {
-        connected(event) {
-          if (closed || previous !== upstream || !previous.complete) {
-            next.leave(handoff);
-            return;
-          }
-          previous.leave(reader);
-          upstream = next;
-          stream.upstreamId = event.data?.stream;
-          next.join(reader);
-          next.leave(handoff);
-        },
-        send() {},
-        ended() {},
-      };
-      cancelHandoff = () => next.leave(handoff);
-      separating = next
-        .join(handoff)
-        .then(() => upstream === next)
-        .finally(() => {
-          cancelHandoff = undefined;
+    const isolate = async (server: OpenCodeServer, signal: AbortSignal) => {
+      if (closed || !upstream || !stream.upstreamId || signal.aborted) return false;
+      if (!separating) {
+        if (upstream.claim()) return true;
+        separating = splitFeed(upstream, connect(server, false), reader, (feed) => {
           separating = undefined;
+          if (feed) upstream = feed;
         });
-      return separating;
+      }
+      return separating.wait(signal);
     };
     // Awake without a request from this client, as for T3, it gets OpenCode's events too. Never woken from here.
     const join = () => {

@@ -1110,7 +1110,8 @@ export class Fleet extends EventEmitter<FleetEvents> {
     const vm = this.store.openCodeVm(vmId);
     const box = waking ?? (this.machineReady(vmId) ? this.boxes.get(vmId) : undefined);
     if (!vm || !box) throw new Error(`VM ${vmId} is not awake.`);
-    const release = this.lease(vmId);
+    // Failed scheduled starts must not keep an otherwise idle machine alive.
+    const release = this.lease(vmId, { touch: false });
     const password = vm.opencodePassword ?? newToken();
     if (!vm.opencodePassword) this.store.updateVm(vmId, { opencodePassword: password });
     const started = performance.now();
@@ -1125,7 +1126,10 @@ export class Fleet extends EventEmitter<FleetEvents> {
       const freshBoot = this.restarted.delete(box);
       if (vm.opencodePassword && !freshBoot) {
         const running = new OpenCodeServer(vmId, await preview, password, this.openSocket);
-        if (await running.answers()) return running;
+        if (await running.answers()) {
+          this.touch(vmId);
+          return running;
+        }
       }
       // It starts in the first checkout this VM holds. Clients can work in any folder on the VM, such as another
       // repository's checkout or a worktree.
@@ -1137,6 +1141,7 @@ export class Fleet extends EventEmitter<FleetEvents> {
       const state = await startOpenCode(box, password, checkout, detail, freshBoot);
       const server = new OpenCodeServer(vmId, await preview, password, this.openSocket, state === "deferred" ? Date.now() + 60_000 : undefined);
       if (state === "listening" && !(await server.answers())) throw new Error("OpenCode did not answer its startup check.");
+      this.touch(vmId);
       this.traffic.record({ kind: "provider", operation: "start OpenCode", vmId, status: "ok", durationMs: Math.round(performance.now() - started) });
       return server;
     } catch (error) {
