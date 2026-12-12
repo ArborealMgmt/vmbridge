@@ -17,7 +17,11 @@ import { testEncryption } from "./key.ts";
 const unmeasured = { get: () => null, lastDisk: () => null };
 const scratch = "/workspace/.vmbridge/t3/scratch";
 const config = (vmId: string) => ({
-  environment: { orchestrationProtocolVersion: 2, environmentId: `env-${vmId}` },
+  environment: {
+    orchestrationProtocolVersion: 2,
+    environmentId: `env-${vmId}`,
+    capabilities: { threadProjectFromScratch: vmId === "vm1", threadWorkspaceMoves: true },
+  },
   scratchWorkspaceRoot: scratch,
   newProjectsRoot: "/workspace/.vmbridge/t3/projects",
 });
@@ -87,7 +91,8 @@ async function setup(answer: (vmId: string, tag: string, payload: Wire) => unkno
   }) as unknown as Fleet;
   const traffic = { record: () => {}, refused: () => {} } as unknown as Traffic;
   const hub = new Hub(store, new Settings(store.db), fleet, traffic, unmeasured);
-  for (const id of ["vm1", "vm2"]) await fleet.onConnect(id, backends[id]!);
+  // The home VM need not connect first.
+  for (const id of ["vm2", "vm1"]) await fleet.onConnect(id, backends[id]!);
   const clones = new Clones(hub);
   const rpc = new Rpc(hub, clones, {} as never, traffic, () => false);
   const clients = new Clients(store.db);
@@ -134,6 +139,7 @@ describe("threads without a project and new projects", () => {
     });
     sleep("vm1");
     expect(hub.config()).toMatchObject({
+      environment: { capabilities: { threadProjectFromScratch: true, threadWorkspaceMoves: true } },
       scratchWorkspaceRoot: "/vms/vm1/workspace/.vmbridge/t3/scratch",
       newProjectsRoot: "/vms/vm1/workspace/.vmbridge/t3/projects",
     });

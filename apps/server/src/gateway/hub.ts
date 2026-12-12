@@ -226,7 +226,20 @@ export class Hub extends EventEmitter<HubEvents> {
    * VM has reported a config.
    */
   homeVm(): string | undefined {
-    return this.store.vms().find((vm) => vm.state !== "gone" && this.configs.has(vm.id))?.id;
+    return this.workspaceHosts()[0]?.id;
+  }
+
+  private workspaceHosts() {
+    return this.store.vms().filter((vm) => vm.state !== "gone" && this.configs.has(vm.id));
+  }
+
+  /** Only the home VM creates projects from scratch threads. Any VM can own a workspace being moved. */
+  private workspaceCapabilities() {
+    const support = this.workspaceHosts().map((vm) => this.configs.get(vm.id)?.environment?.capabilities as Wire | undefined);
+    return {
+      threadProjectFromScratch: support[0]?.threadProjectFromScratch === true,
+      threadWorkspaceMoves: support.length > 0 && support.every((caps) => caps?.threadWorkspaceMoves === true),
+    };
   }
 
   out(value: unknown, vmId: string) {
@@ -735,6 +748,7 @@ export class Hub extends EventEmitter<HubEvents> {
       capabilities: {
         repositoryIdentity: true,
         connectionProbe: true,
+        ...this.workspaceCapabilities(),
         inlineMessageContext: true,
         vcsBranchStatus: true,
         // Agents' browser tabs run on the VMs' T3 servers, which VM Bridge relays.
@@ -771,6 +785,16 @@ export class Hub extends EventEmitter<HubEvents> {
     const configs = this.activeConfigs();
     base.environment = this.descriptor(configs);
     base.auth = bridgeAuth;
+    // Scratch threads and new projects go to the home VM, so clients get its folders for them. A project counts as
+    // scratch to clients when its root is `scratchWorkspaceRoot`.
+    const home = this.homeVm();
+    if (home && home !== vmId) {
+      const local = this.out(this.configs.get(home), home) as ServerConfig;
+      for (const key of ["scratchWorkspaceRoot", "newProjectsRoot"]) {
+        if (local[key] === undefined) delete base[key];
+        else base[key] = local[key];
+      }
+    }
     const agents = this.agents();
     base.providers = agents;
     base.keybindings = resolveKeybindings(this.defaultKeybindings(base), this.settings.get("keybindings"));
@@ -784,14 +808,6 @@ export class Hub extends EventEmitter<HubEvents> {
       base.settings.secretProviders = {};
       base.settings.usageLimitSources = {};
       base.settings.textGenerators = {};
-    }
-    // Scratch threads and new projects go to the home VM, so clients get its folders for them. A project counts as
-    // scratch to clients when its root is `scratchWorkspaceRoot`.
-    const home = this.homeVm();
-    const local = home ? (this.out(this.configs.get(home), home) as ServerConfig) : base;
-    for (const key of ["scratchWorkspaceRoot", "newProjectsRoot"]) {
-      if (local[key] === undefined) delete base[key];
-      else base[key] = local[key];
     }
     // These settings belong to one server. The gateway cannot save a provider or resolve its references.
     delete base.secretProviderSettings;
