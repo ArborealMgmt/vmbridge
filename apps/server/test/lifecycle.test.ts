@@ -123,7 +123,16 @@ function setup(skillRoots?: string[]) {
    * What OpenCode's server on the VM says about its agents, or another probe `answer`, and how often VM Bridge stopped
    * it. With `failStop`, stopping it fails.
    */
-  const opencode = { busy: false, schedule: "unknown", answer: undefined as string | undefined, starts: 0, stops: 0, failStart: false, failStop: false };
+  const opencode = {
+    busy: false,
+    schedule: "unknown",
+    answer: undefined as string | undefined,
+    starts: 0,
+    stops: 0,
+    failStart: false,
+    failStop: false,
+    startGate: undefined as ReturnType<typeof gate> | undefined,
+  };
   /** What each skills sync sent, and the order skill syncs and T3 starts happened in. */
   const synced: { skills: { name: string; files?: unknown[] }[]; instructions: { agent: string; text: string }[] }[] = [];
   const order: string[] = [];
@@ -137,9 +146,10 @@ function setup(skillRoots?: string[]) {
     files[startedPath] = /^VMBRIDGE_CREDENTIALS=(.*)$/m.exec(server.env)?.[1] ?? "";
   };
   /** Does what a program `prepareVm` or `writeCredentials` sends does to the files, and reports as `prepareVm` reads it. */
-  const runProgram = (program: string) => {
+  const runProgram = async (program: string) => {
     if (program.includes("Starting OpenCode") || program.includes("opencode/server.log")) {
       opencode.starts++;
+      if (opencode.startGate) await opencode.startGate.promise;
       return opencode.failStart ? failed : ok("up");
     }
     // OpenCode's stop script.
@@ -1080,6 +1090,30 @@ describe("idle sleep", () => {
     // A provider can finish confirming the stop after the recorded timer has passed.
     store.updateVm(vm.id, { lastSleptAt: due + 1 });
     await hub.sweep(due + 2);
+    await until(() => store.snapshot(vm.id, "opencode_due") === null);
+    expect(opencode.starts).toBe(2);
+  });
+
+  test("manual sleep during a scheduled OpenCode start keeps the timer for the next wake", async () => {
+    const { fleet, hub, store, opencode } = idleFleet();
+    const vm = await fleet.create();
+    await fleet.ensure(vm.id);
+    const due = Date.now();
+    store.saveSnapshot(vm.id, "opencode_due", due);
+    opencode.schedule = String(due);
+    opencode.startGate = gate();
+    try {
+      await hub.sweep(due);
+      await until(() => opencode.starts === 1);
+      expect(fleet.leased(vm.id)).toBe(true);
+      await fleet.sleep(vm.id);
+    } finally {
+      opencode.startGate.release();
+    }
+    await until(() => !fleet.leased(vm.id));
+    expect(store.vm(vm.id)?.state).toBe("sleeping");
+    expect(store.snapshot(vm.id, "opencode_due")).toBe(due);
+    await hub.sweep(due + 15_000);
     await until(() => store.snapshot(vm.id, "opencode_due") === null);
     expect(opencode.starts).toBe(2);
   });

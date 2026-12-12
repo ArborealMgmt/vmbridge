@@ -1513,7 +1513,10 @@ export class Hub extends EventEmitter<HubEvents> {
             .machine(vm.id)
             .then(() => this.fleet.opencode(vm.id))
             .then(() => {
-              if (this.store.snapshot<number>(vm.id, "opencode_due") === openCode) this.store.saveSnapshot(vm.id, "opencode_due", null);
+              // Explicit sleep can take the machine away while OpenCode is starting and save the same timer again.
+              if (this.fleet.machineReady(vm.id) && this.store.snapshot<number>(vm.id, "opencode_due") === openCode) {
+                this.store.saveSnapshot(vm.id, "opencode_due", null);
+              }
               if (this.scheduledStarts.get(vm.id) === current) this.scheduledStarts.delete(vm.id);
             })
             .catch(() => {
