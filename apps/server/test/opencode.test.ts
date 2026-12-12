@@ -1,10 +1,10 @@
 import { EventEmitter } from "node:events";
-import { afterAll, beforeEach, describe, expect, test } from "bun:test";
+import { afterAll, beforeEach, describe, expect, spyOn, test } from "bun:test";
 import { openDatabase } from "../src/bun/sqlite.ts";
 import { openSocket } from "../src/bun/socket.ts";
 import type { Fleet } from "../src/fleet.ts";
 import { matchOpenCodeRequest, OpenCodeGateway, promptText } from "../src/gateway/opencode.ts";
-import { issueSession, projectHost } from "../src/gateway/opencode-auth.ts";
+import { issueSession, projectHost, sessionSeconds } from "../src/gateway/opencode-auth.ts";
 import { Store } from "../src/store.ts";
 import { Traffic } from "../src/traffic.ts";
 import { OpenCodeServer } from "../src/vm/opencode.ts";
@@ -47,9 +47,9 @@ const vm = Bun.serve({
       );
     }
     if (url.pathname === "/api/event") {
-      // Two of OpenCode's events, the first split across chunks. With `hold`, the stream stays open after them.
-      const chunks = ['data: {"id":"evt_1","type":"server.', 'connected","data":{"stream":"actual-stream"}}\n\n', 'data: {"id":"evt_2","type":"x","data":{}}\n\n'];
-      if (url.searchParams.has("partial")) chunks[2] = 'data: {"id":"evt_2",';
+      // Two of OpenCode's events split across chunks. With `hold`, the stream stays open after them.
+      const chunks = ['data: {"id":"evt_1","type":"server.', 'connected","data":{"stream":"actual-stream"}}\n\n', 'data: {"id":', '"evt_2",'];
+      if (!url.searchParams.has("partial")) chunks.push('"type":"x","data":{}}\n\n');
       return new Response(
         new ReadableStream({
           async pull(controller) {
@@ -142,6 +142,22 @@ const noUpgrade = () => null;
 
 function send(gateway: OpenCodeGateway, path: string, init: RequestInit = {}) {
   return gateway.fetch(new Request(`http://bridge.test${path}`, init), noUpgrade) as Promise<Response>;
+}
+
+function readThrough(reader: Pick<ReadableStreamDefaultReader<Uint8Array>, "read">) {
+  const decoder = new TextDecoder();
+  let buffered = "";
+  return async (delimiter: string) => {
+    while (!buffered.includes(delimiter)) {
+      const next = await reader.read();
+      if (next.done) throw new Error("Stream ended before the expected data");
+      buffered += decoder.decode(next.value, { stream: true });
+    }
+    const end = buffered.indexOf(delimiter) + delimiter.length;
+    const text = buffered.slice(0, end);
+    buffered = buffered.slice(end);
+    return text;
+  };
 }
 
 async function expectNoSecrets(response: Response) {
@@ -278,7 +294,8 @@ describe("OpenCode gateway", () => {
   });
 
   test("root credentials and dedicated hosts follow password rotation, deletion and project creation", async () => {
-    const domain = "oc.example.com";
+    const domain = "bücher.example";
+    expect(projectHost("p1", domain)).toEndWith(".xn--bcher-kva.example");
     const { gateway, store } = setup({ domain });
     const check = async (password: string, project?: string) => {
       const host = project ? projectHost(project, domain) : "bridge.test";
@@ -298,6 +315,23 @@ describe("OpenCode gateway", () => {
     store.setOpenCodePassword("new", "created");
     expect(await check("created", "new")).toBe(200);
     expect(await check("created")).toBe(200);
+  });
+
+  test("unreadable credentials fail closed without disabling other projects", async () => {
+    const { store, gateway } = setup();
+    store.db.run("UPDATE projects SET opencode_password = ? WHERE id = ?", "v1:corrupt", "p2");
+    expect((await send(gateway, "/api/info", { headers: { authorization: basic(projectPassword) } })).status).toBe(200);
+    expect((await send(gateway, "/api/info", { headers: { authorization: basic("other-pass") } })).status).toBe(401);
+  });
+
+  test("the T3 browser keeps its root preflights", () => {
+    for (const path of ["/api/auth/session", "/api/auth/websocket-ticket/rpc"]) {
+      const request = new Request("https://bridge.test" + path, {
+        method: "OPTIONS",
+        headers: { origin: "https://app.t3.codes", "access-control-request-method": "POST" },
+      });
+      expect(matchOpenCodeRequest(request)).toBeNull();
+    }
   });
 
   test("cached credentials still check the requested project and password rotation", async () => {
@@ -622,11 +656,11 @@ describe("OpenCode gateway", () => {
     const { gateway, fleet } = setup();
     const response = await send(gateway, "/opencode/p1/api/event?partial&hold", { headers: { authorization: basic(projectPassword) } });
     const reader = response.body!.getReader();
-    const decoder = new TextDecoder();
+    const read = readThrough(reader);
     try {
-      expect(decoder.decode((await reader.read()).value)).toContain("server.connected");
-      const next = await Promise.race([reader.read(), Bun.sleep(500).then(() => null)]);
-      expect(decoder.decode(next?.value)).toBe('data: {"id":"evt_2",');
+      expect(await read("\n\n")).toContain("server.connected");
+      const partial = 'data: {"id":"evt_2",';
+      expect(await Promise.race([read(partial), Bun.sleep(500).then(() => null)])).toBe(partial);
       // A new handshake cannot follow a truncated JSON object on the same client stream.
       fleet.emit("offline", "vm1");
       expect((await reader.read()).done).toBe(true);
@@ -752,7 +786,8 @@ describe("OpenCode gateway", () => {
     const headers = { authorization: basic(projectPassword) };
     const events = await send(gateway, "/api/event?hold", { headers });
     const reader = events.body!.getReader();
-    const frame = async () => JSON.parse(new TextDecoder().decode((await reader.read()).value).slice(6)) as { type: string; data: { stream: string } };
+    const read = readThrough(reader);
+    const frame = async () => JSON.parse((await read("\n\n")).slice(6)) as { type: string; data: { stream: string } };
     const first = await frame();
     expect(first.data.stream).toBeTruthy();
     const spaces = [{ space: "app", cursor: "start" }];
@@ -785,6 +820,34 @@ describe("OpenCode gateway", () => {
     expect(calls.forgot).toBe(0);
     gateway.disconnect("p1");
     expect((await send(gateway, path)).status).toBe(401);
+  });
+
+  test("an expiring session ends its open SSE and WebSocket without rotating the project password", async () => {
+    const { gateway } = setup();
+    const clock = spyOn(Date, "now").mockReturnValue(Date.now() - sessionSeconds * 1000 + 300);
+    const session = issueSession(projectPassword, "p1", null);
+    clock.mockRestore();
+    const authorization = basic(session);
+    const opened = Promise.withResolvers<void>();
+    const closed = Promise.withResolvers<void>();
+    await gateway.fetch(new Request("http://bridge.test/api/socket", { headers: { authorization, upgrade: "websocket" } }), (_request, viewer) => {
+      viewer.opened({ send: () => opened.resolve(), close: () => closed.resolve() });
+      return undefined;
+    });
+    await opened.promise;
+    const events = await send(gateway, "/api/event?hold", { headers: { authorization } });
+    const reader = events.body!.getReader();
+    try {
+      expect((await reader.read()).done).toBe(false);
+      const drained = (async () => {
+        while (!(await reader.read()).done) continue;
+      })();
+      expect(await Promise.race([Promise.all([closed.promise, drained]).then(() => true), Bun.sleep(1000).then(() => false)])).toBe(true);
+      expect((await send(gateway, "/api/info", { headers: { authorization: basic(projectPassword) } })).status).toBe(200);
+    } finally {
+      gateway.disconnect("p1");
+      await reader.cancel();
+    }
   });
 
   test("rotating a password closes its paired socket and held stream within 500 ms, leaving other projects connected", async () => {

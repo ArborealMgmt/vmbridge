@@ -70,10 +70,15 @@ export function allowedOrigin(request: Request, url: URL) {
 }
 
 // A wildcard DNS entry is optional. Project IDs can contain characters that are not legal in DNS labels.
+function domainName(domain: string) {
+  return /^[a-z0-9.-]+$/.test(domain) ? domain : (URL.parse("https://" + domain)?.hostname ?? "");
+}
+
 export function projectHost(id: string, domain: string) {
-  return `oc-${digest(id).toString("hex").slice(0, 24)}.${domain.toLowerCase()}`;
+  return `oc-${digest(id).toString("hex").slice(0, 24)}.${domainName(domain)}`;
 }
 
 export function dedicatedHost(url: URL, domain?: string) {
-  return !!domain && url.hostname.endsWith("." + domain.toLowerCase());
+  const host = domain && domainName(domain);
+  return !!host && url.hostname.endsWith("." + host);
 }

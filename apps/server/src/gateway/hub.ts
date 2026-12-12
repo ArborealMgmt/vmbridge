@@ -1494,18 +1494,22 @@ export class Hub extends EventEmitter<HubEvents> {
       const openCode = this.store.snapshot<number>(vm.id, "opencode_due");
       const needsOpenCode = due(openCode);
       const wake = vm.state === "sleeping" && (needsOpenCode || due(this.nextRun(vm.id)));
-      const start = needsOpenCode && (vm.state === "ready" || vm.state === "busy");
+      const retry = vm.state === "error" && !this.fleet.waitingForMachine(vm.id);
+      const start = needsOpenCode && (vm.state === "ready" || vm.state === "busy" || retry);
       if ((wake || start) && !this.budget?.refusal()) {
         if (vm.state === "sleeping") this.traffic.record({ kind: "system", operation: "Waking VM for an automation", vmId: vm.id });
-        // Another client may have woken T3 already. Start OpenCode too and let it run the timer exactly once.
-        void this.fleet
-          .ensure(vm.id)
-          .then(async () => {
-            if (!needsOpenCode) return;
-            await this.fleet.opencode(vm.id);
-            if (this.store.snapshot<number>(vm.id, "opencode_due") === openCode) this.store.saveSnapshot(vm.id, "opencode_due", null);
-          })
-          .catch(() => {});
+        // machine starts T3 too, but a slow or failed T3 connection must not block OpenCode.
+        if (needsOpenCode) {
+          void this.fleet
+            .machine(vm.id)
+            .then(() => this.fleet.opencode(vm.id))
+            .then(() => {
+              if (this.store.snapshot<number>(vm.id, "opencode_due") === openCode) this.store.saveSnapshot(vm.id, "opencode_due", null);
+            })
+            .catch(() => {});
+          continue;
+        }
+        void this.fleet.ensure(vm.id).catch(() => {});
       }
       // Failed while it may still run, with no connection to tell whether anything does: it sleeps once idle as long. One
       // waiting for its provider to have a machine for it is not running, and the fleet keeps trying to bring it back.

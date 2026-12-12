@@ -75,7 +75,20 @@ const ticketRoute = (path: string) => ticketed.some((pattern) => pattern.test(pa
 const issuesTicket = /^\/api\/(?:pty\/[\w-]+\/connect-token|experimental\/(?:persistent-pty\/[\w-]+\/connect-token|client-mcp\/token|machine\/file\/ticket))$/;
 type Destination = { projectId: string; worktree: Worktree | null };
 type Identity = Destination & { expires: number };
-type Ticket = Destination & { vmId: string; expires: number; grant: symbol };
+type Ticket = Destination & { vmId: string; expires: number; sessionExpires: number; grant: symbol };
+
+// A session can last longer than the largest delay supported by setTimeout.
+function closeAtExpiry(expires: number, close: () => void) {
+  if (!Number.isFinite(expires)) return;
+  const delay = () => Math.min(Math.max(0, expires - Date.now()), 2_147_483_647);
+  const check = () => {
+    if (expires <= Date.now()) close();
+    else timer = setTimeout(check, delay());
+  };
+  let timer = setTimeout(check, delay());
+  return () => clearTimeout(timer);
+}
+
 /**
  * Where OpenCode's clients trade a pairing code for a password. VM Bridge answers it, at the root too: OpenCode's phone
  * app takes only an address without a path, and the code says which project it is for.
@@ -162,7 +175,10 @@ export function matchOpenCodeRequest(request: Request, domain?: string, url = ne
   if (atRoot(path)) {
     const explicit = givenPassword(request, url);
     if (explicit !== null || (ticketRoute(path) && url.searchParams.has("ticket"))) return { url, explicit };
-    if (request.method === "OPTIONS" && request.headers.has("access-control-request-method")) return { url, explicit };
+    if (request.method === "OPTIONS" && request.headers.has("access-control-request-method")) {
+      // A preflight has no Basic credential. Leave other browser origins to the T3 gateway.
+      return allowedOrigin(request, url) ? { url, explicit } : null;
+    }
   }
   return (atRoot(path) || webPath(path)) && sessionCookie(request, url) ? { url, explicit: givenPassword(request, url) } : null;
 }
@@ -630,6 +646,8 @@ export class OpenCodeGateway {
     }
     if (!signedIn && !issued && !this.store.openCodePassword(project.id)) return unauthorized(request);
     const grant = issued?.grant ?? this.store.openCodeGrant(project.id);
+    // A ticket's short lifetime limits when the socket can open, not how long it can stay connected.
+    const sessionExpires = Math.min(identity?.expires ?? Infinity, issued?.sessionExpires ?? Infinity);
     if (target.worktree && !project.vms.some((entry) => entry.vmId === target.worktree!.vmId)) return notFound();
     if (pathname === "/api/pair") {
       if (!signedIn || request.method !== "POST") return notFound();
@@ -656,7 +674,7 @@ export class OpenCodeGateway {
       const port = Number(devPort[1]);
       const rest = target.path.slice(devPort[0].length);
       return target.worktree && port <= 65_535
-        ? await this.devServer(request, relay, project.id, target.worktree.vmId, port, rest.startsWith("/") ? rest : `/${rest}`)
+        ? await this.devServer(request, relay, project.id, target.worktree.vmId, port, rest.startsWith("/") ? rest : `/${rest}`, sessionExpires)
         : notFound();
     }
 
@@ -687,7 +705,7 @@ export class OpenCodeGateway {
       const directory = folder ?? project.vms.find((entry) => entry.vmId === known)?.checkoutPath;
       const toast = vm && directory ? toastFrame(directory, `Running on ${vm.name} (${providers[vm.provider].label})`) : null;
       seen.vmId = known;
-      return this.holdEvents(request, project.id, known, target.path, toast);
+      return this.holdEvents(request, project.id, known, target.path, toast, sessionExpires);
     }
     // Neither wakes a sleeping VM: a ticket comes from a VM that was awake, and an event stream is held while it sleeps.
     const waking = signedIn && !events && !handshake && !ticketedRequest;
@@ -720,7 +738,7 @@ export class OpenCodeGateway {
     const waiting = this.waiting.get(vmId);
     if (waiting) await within(Promise.all(Array.from(waiting, (stream) => stream.attach(server))), attachWaitMs);
     // Credentials can rotate during a long wake. Check again before opening either transport.
-    if (grant !== this.store.openCodeGrant(project.id) || (identity && identity.expires <= Date.now())) {
+    if (grant !== this.store.openCodeGrant(project.id) || sessionExpires <= Date.now()) {
       seen.refusal = "wrong password";
       return unauthorized(request);
     }
@@ -737,14 +755,14 @@ export class OpenCodeGateway {
           if (error instanceof OpenCodeUnreachable && !handshake && !ticketedRequest) this.fleet.forgetOpenCode(vmId, server);
           throw error;
         });
-      return this.socket(request, relay, project.id, vmId, open, seen);
+      return this.socket(request, relay, project.id, vmId, open, seen, sessionExpires);
     }
     if (folder && request.method === "POST" && (pathname === "/api/session" || pathname === "/api/experimental/session/import")) {
       const body = await request
         .clone()
         .json()
         .catch(() => null);
-      if (grant !== this.store.openCodeGrant(project.id)) return unauthorized(request);
+      if (grant !== this.store.openCodeGrant(project.id) || sessionExpires <= Date.now()) return unauthorized(request);
       if (body && typeof body === "object" && !Array.isArray(body) && !("parentID" in body && body.parentID) && !("location" in body && body.location)) {
         request = new Request(request, { body: JSON.stringify({ ...body, location: { directory: folder } }) });
       }
@@ -788,7 +806,7 @@ export class OpenCodeGateway {
     const expires = Math.min(sessionExpires, data?.expires ?? now + (data?.expires_in ?? 0) * 1000);
     if (!key || !(expires > now) || grant !== this.store.openCodeGrant(projectId)) return reply;
     for (const [id, entry] of this.tickets) if (entry.expires <= now) this.tickets.delete(id);
-    this.tickets.set(key, { projectId, worktree, vmId, expires, grant });
+    this.tickets.set(key, { projectId, worktree, vmId, expires, sessionExpires, grant });
     return reply;
   }
 
@@ -821,7 +839,7 @@ export class OpenCodeGateway {
    * each sleep. The stream starts with VM Bridge's own `server.connected` and gets OpenCode's events whenever OpenCode
    * runs: at once on an awake VM, else once a request wakes it or the VM is awake at a heartbeat.
    */
-  private holdEvents(request: Request, projectId: string, vmId: string, path: string, toast: string | null): Response {
+  private holdEvents(request: Request, projectId: string, vmId: string, path: string, toast: string | null, expires: number): Response {
     const encoder = new TextEncoder();
     let controller: ReadableStreamDefaultController<Uint8Array> | undefined;
     let closed = false;
@@ -855,6 +873,7 @@ export class OpenCodeGateway {
       if (closed) return;
       clearTimeout(fallback);
       closed = true;
+      cancelExpiry?.();
       clearInterval(heartbeat);
       upstream?.abort();
       streams.delete(stream);
@@ -937,6 +956,7 @@ export class OpenCodeGateway {
       send(": heartbeat\n\n");
       join();
     }, heartbeatMs);
+    const cancelExpiry = closeAtExpiry(expires, close);
     const stream: HeldStream = { vmId, spaces: new Set(), attach, close };
     streams.add(stream);
     wait();
@@ -1007,10 +1027,10 @@ export class OpenCodeGateway {
    * a dev server's cookies pass both ways, as its app may sign in with them, except the preview's own credentials.
    * It is not recorded as traffic: a dev server's page loads hundreds of files.
    */
-  private async devServer(request: Request, relay: WatchUpgrade, projectId: string, vmId: string, port: number, path: string) {
+  private async devServer(request: Request, relay: WatchUpgrade, projectId: string, vmId: string, port: number, path: string, expires: number) {
     const access = this.connectionsFor(projectId).end.signal;
     const preview = await this.fleet.portPreview(vmId, port);
-    if (access.aborted) return unauthorized(request);
+    if (access.aborted || expires <= Date.now()) return unauthorized(request);
     if (!preview) return tryAgain("This worktree's VM is asleep. A prompt in OpenCode wakes it.");
     const target = previewTarget(preview, path);
     const own = Object.entries(preview.headers ?? {});
@@ -1021,7 +1041,7 @@ export class OpenCodeGateway {
         ?.split(",")
         .map((protocol) => protocol.trim())
         .filter(Boolean);
-      return this.socket(request, relay, projectId, vmId, () => this.fleet.openSocket(target, Object.fromEntries(own), 15_000, protocols), {});
+      return this.socket(request, relay, projectId, vmId, () => this.fleet.openSocket(target, Object.fromEntries(own), 15_000, protocols), {}, expires);
     }
     const headers = new Headers(request.headers);
     // The app's own credentials pass. Basic auth is VM Bridge's password, which the sidebar sends as `auth_token`
@@ -1215,13 +1235,15 @@ export class OpenCodeGateway {
     return new Response(upstream.body, { status: upstream.status, statusText: upstream.statusText, headers: answer });
   }
 
-  private socket(request: Request, relay: WatchUpgrade, projectId: string, vmId: string, open: () => Promise<WebSocket>, seen: Seen) {
+  private socket(request: Request, relay: WatchUpgrade, projectId: string, vmId: string, open: () => Promise<WebSocket>, seen: Seen, expires: number) {
     const relays = this.connectionsFor(projectId).relays;
     const remove = () => {
+      cancelExpiry?.();
       this.relays.delete(stream);
       relays.delete(stream);
     };
     const stream = { vmId, ...previewRelay(open, remove, () => this.touch(vmId)) };
+    const cancelExpiry = closeAtExpiry(expires, () => stream.end(1001, "Session expired"));
     relays.add(stream);
     this.relays.add(stream);
     const upgraded = relay(request, stream.viewer);

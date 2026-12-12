@@ -1036,6 +1036,34 @@ describe("idle sleep", () => {
     expect(events).toEqual(["create", "wake", "sleep"]);
   });
 
+  test("a failed scheduled wake retries and starts OpenCode without waiting for T3", async () => {
+    const { fleet, hub, driver, store, opencode } = idleFleet();
+    const vm = await fleet.create();
+    await fleet.ensure(vm.id);
+    const due = later() + 600_000;
+    opencode.answer = "idle " + due;
+    await hub.sweep(later());
+    const wake = driver.wake;
+    driver.wake = async () => {
+      throw new Error("Temporary wake failure");
+    };
+    await hub.sweep(due - 90_000);
+    await until(() => store.vm(vm.id)?.state === "error");
+    expect(store.snapshot(vm.id, "opencode_due")).toBe(due);
+    driver.wake = wake;
+    const t3 = gate();
+    fleet.onConnect = () => t3.promise;
+    try {
+      await hub.sweep(due - 30_000);
+      await until(() => store.snapshot(vm.id, "opencode_due") === null);
+      expect(opencode.starts).toBe(1);
+      expect(fleet.backend(vm.id)).toBeUndefined();
+    } finally {
+      t3.release();
+    }
+    await until(() => !!fleet.backend(vm.id));
+  });
+
   test("persists the next OpenCode timer before sleep and starts OpenCode on the scheduled wake", async () => {
     const { fleet, hub, store, events, opencode } = idleFleet();
     const vm = await fleet.create();

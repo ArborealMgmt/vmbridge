@@ -1,7 +1,7 @@
 import { EventEmitter } from "node:events";
 import type { Sql } from "./sql.ts";
 import type { ProviderId, SpotCapacity, VmSize, VmState } from "@vmbridge/contracts";
-import { Encryption } from "./encryption.ts";
+import { Encryption, EncryptionKeyError } from "./encryption.ts";
 import type { Plaintext } from "./settings.ts";
 
 export interface VmRow {
@@ -360,7 +360,14 @@ export class Store extends EventEmitter<{ openCodeRevoked: [projectId: string] }
         "SELECT id, opencode_password AS sealed FROM projects WHERE opencode_password IS NOT NULL ORDER BY created_at",
       );
       for (const { id, sealed } of rows) {
-        const fingerprint = this.encryption.fingerprint(this.encryption.open(sealed, `project:${id}:opencodePassword`));
+        let fingerprint: string;
+        try {
+          fingerprint = this.encryption.fingerprint(this.encryption.open(sealed, `project:${id}:opencodePassword`));
+        } catch (error) {
+          // A damaged record cannot authenticate. Never let it disable other projects or overwrite it.
+          if (error instanceof EncryptionKeyError) continue;
+          throw error;
+        }
         byProject.set(id, fingerprint);
         if (!byPassword.has(fingerprint)) byPassword.set(fingerprint, id);
       }
