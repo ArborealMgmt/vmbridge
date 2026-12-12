@@ -18,10 +18,10 @@ On the released 1.1.33 baseline, 51 of 274 RPC methods were compatible, 65 parti
 <!-- t3-compat:totals:start -->
 | Surface | Compatible | Partial | Unsupported | Total |
 | --- | --- | --- | --- | --- |
-| RPC methods | 80 | 65 | 129 | 274 |
+| RPC methods | 79 | 66 | 129 | 274 |
 | HTTP and media routes | 13 | 5 | 82 | 100 |
 
-- RPC methods: 80 of 274 compatible (29%), 145 of 274 at least partly (53%).
+- RPC methods: 79 of 274 compatible (29%), 145 of 274 at least partly (53%).
 - HTTP and media routes: 13 of 100 compatible (13%), 18 of 100 at least partly (18%).
 <!-- t3-compat:totals:end -->
 
@@ -31,7 +31,7 @@ These ratings describe how the gateway handles a request. The client may hide a 
 
 ## Verification
 
-The combined checkout passed typecheck, 811 tests with one provider test skipped, and the local Cloudflare Workers checks. Two isolated upstream nightly servers verified merged thread metadata, ordinary stop, opening and closing a terminal, tool discovery, image persistence and scratch ownership through the gateway. A media ticket opened a tunnel to a discovered local service through the nightly server. These tests used a local fleet fixture. They did not exercise paid cloud instances or every method listed here.
+The combined checkout passed typecheck, the full local test suite with one provider test skipped, and the local Cloudflare Workers checks. Two isolated upstream nightly servers verified merged thread metadata, ordinary stop, opening and closing a terminal, tool discovery, image persistence and scratch ownership through the gateway. A media ticket opened a tunnel to a discovered local service through the nightly server. These tests used a local fleet fixture. They did not exercise paid cloud instances or every method listed here.
 
 ## Reading the tables
 
@@ -292,13 +292,13 @@ Forwarding a prefix is not support. VM Bridge forwards whole prefixes such as `o
 
 | Method | Status | Notes |
 | --- | --- | --- |
-| `terminal.open` | Compatible | Wakes the owner. A draft uses its working directory. Its terminal stays there if the thread moves. |
+| `terminal.open` | Compatible | Wakes the owner. VM Bridge remembers a draft terminal’s original host in memory if the thread moves. |
 | `terminal.attach` | Compatible | First attach wakes the owner. A resumed stream waits for reconnection and uses its last output position. |
 | `terminal.observe` | Compatible | Waits across disconnects. Ends on VM removal. |
 | `terminal.write` | Partial | Requires a connection. Offline writes start a wake and fail immediately so keystrokes are never replayed. |
 | `terminal.resize` | Partial | Requires a connection. With several viewers, the most recent resize wins. |
 | `terminal.clear` | Partial | Requires a connection. |
-| `terminal.close` | Compatible | Wakes the owner. |
+| `terminal.close` | Partial | Wakes the owner. If a draft terminal and its placed thread are on different VMs, close terminals individually. |
 
 ### Workspaces
 
