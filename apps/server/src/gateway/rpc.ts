@@ -56,6 +56,28 @@ const tagged = (requestId: RequestId, error: Wire) => ({
   exit: { _tag: "Failure", cause: [{ _tag: "Fail", error }] },
 });
 
+/** Stream values that go to many clients alike, with their text once a first client was sent one. See `frameText`. */
+const sharedValues = new WeakMap<object, string | undefined>();
+
+/** The shell stream's snapshot of each merged shell, one value for every client following it. */
+const shellSnapshots = new WeakMap<object, Wire>();
+
+/**
+ * A frame as the text a client's socket sends. A chunk of a shared value reuses that value's text, so the merged shell
+ * becomes text once per change rather than once per client following it.
+ */
+export function frameText(frame: Wire): string {
+  const values = frame._tag === "Chunk" && Array.isArray(frame.values) && Object.keys(frame).length === 3 ? frame.values : [];
+  const value: unknown = values.length === 1 ? values[0] : undefined;
+  if (typeof value !== "object" || value === null || !sharedValues.has(value)) return JSON.stringify(frame);
+  let text = sharedValues.get(value);
+  if (text === undefined) {
+    text = JSON.stringify(value);
+    sharedValues.set(value, text);
+  }
+  return `{"_tag":"Chunk","requestId":${JSON.stringify(frame.requestId)},"values":[${text}]}`;
+}
+
 type StreamEvent = "shell" | "config" | "scheduledTasks" | "clones";
 
 type SearchMatch = Wire & { threadId: string; source?: string; quality?: number; messageCreatedAt?: string | null };
@@ -198,7 +220,7 @@ export class Rpc {
       "server.refreshProviders": async (call) => this.reply(call, { providers: await hub.refreshAgents(call.payload) }),
       "server.updateProvider": async (call) => this.reply(call, { providers: await hub.updateAgent(call.payload) }),
       subscribeServerConfig: (call) => this.serverConfig(call),
-      "orchestration.subscribeShell": (call) => this.stream(call, "shell", () => ({ kind: "snapshot", snapshot: hub.shell() })),
+      "orchestration.subscribeShell": (call) => this.stream(call, "shell", () => this.shellSnapshot()),
       "scheduledTasks.subscribe": (call) => this.stream(call, "scheduledTasks", () => hub.scheduledTasks()),
       subscribeProjectClones: (call) => this.stream(call, "clones", () => clones.list()),
       "projectClone.start": (call) => {
@@ -372,6 +394,18 @@ export class Rpc {
 
   private chunk(call: Call, value: unknown) {
     call.client.send({ _tag: "Chunk", requestId: call.id, values: [value] });
+  }
+
+  /** The shell stream's snapshot: the same value for every client until the merged shell changes. */
+  private shellSnapshot() {
+    const shell = this.hub.shell();
+    let value = shellSnapshots.get(shell);
+    if (!value) {
+      value = { kind: "snapshot", snapshot: shell };
+      shellSnapshots.set(shell, value);
+      sharedValues.set(value, undefined);
+    }
+    return value;
   }
 
   /** Sends `value()` now and again on every `event`, until the client interrupts. */
