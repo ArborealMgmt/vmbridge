@@ -17,8 +17,8 @@ const disconnected = (requestId: string): Exit => ({
 });
 
 /** `path`, with any query, on a VM's preview. */
-export function previewTarget(preview: Preview, path: string) {
-  const base = new URL(preview.url);
+export function previewTarget(preview: Preview | URL, path: string) {
+  const base = preview instanceof URL ? preview : new URL(preview.url);
   const url = new URL(path, base.origin);
   if (!base.search) return url;
   // Some providers carry preview credentials in the query string. They replace any the client sent under the same

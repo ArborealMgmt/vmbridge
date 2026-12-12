@@ -380,7 +380,9 @@ export class OpenCodeUnreachable extends Error {}
 
 /** The OpenCode server on one VM, reached through its preview. The VM's password and the preview never leave this class. */
 export class OpenCodeServer {
-  private readonly authorization: string;
+  private readonly base: URL;
+  private readonly previewHeaders: Record<string, string>;
+  private readonly authorizedHeaders: Record<string, string>;
   private probe?: { started: number; data: Record<string, unknown> };
 
   constructor(
@@ -390,7 +392,9 @@ export class OpenCodeServer {
     private readonly openSocket: OpenSocket,
     private readonly recheckAt = Infinity,
   ) {
-    this.authorization = `Basic ${btoa(`opencode:${password}`)}`;
+    this.base = new URL(preview.url);
+    this.previewHeaders = Object.fromEntries(new Headers(preview.headers));
+    this.authorizedHeaders = { ...this.previewHeaders, authorization: `Basic ${btoa(`opencode:${password}`)}` };
   }
 
   /** A preview with an expiry stops working then, so a new one is fetched a minute before. */
@@ -398,16 +402,14 @@ export class OpenCodeServer {
     return Date.now() >= this.recheckAt || (this.preview.expiresAt !== undefined && this.preview.expiresAt - Date.now() < 60_000);
   }
 
-  // Each caller supplies fresh headers. Add the preview and VM credentials to that private copy.
-  private headers(headers = new Headers(), authenticate = true) {
-    for (const [name, value] of Object.entries(this.preview.headers ?? {})) headers.set(name, value);
-    if (authenticate) headers.set("authorization", this.authorization);
-    return headers;
+  private headers(headers: Headers, authenticate = true) {
+    const own = authenticate ? this.authorizedHeaders : this.previewHeaders;
+    for (const name in own) headers.set(name, own[name]!);
   }
 
   /** Resolve the preview and install its private credentials once for an exact, repeatable GET. */
   prepareRead(path: string, headers: Headers) {
-    const url = previewTarget(this.preview, path);
+    const url = previewTarget(this.base, path);
     this.headers(headers);
     return (signal: AbortSignal) => this.request(url, { headers, signal });
   }
@@ -415,13 +417,14 @@ export class OpenCodeServer {
   /** `path` carries its query. */
   async fetch(path: string, init: RequestInit & { headers: Headers }, authenticate = true): Promise<Response> {
     this.headers(init.headers, authenticate);
-    return this.request(previewTarget(this.preview, path), init);
+    return this.request(previewTarget(this.base, path), { ...init });
   }
 
   private async request(url: URL, init: RequestInit) {
     try {
       // A redirect could carry the password to another origin.
-      return await fetch(url, { ...init, redirect: "error" });
+      init.redirect = "error";
+      return await fetch(url, init);
     } catch {
       // Fetch errors can include the preview URL, which may hold credentials.
       throw new OpenCodeUnreachable(`OpenCode on VM ${this.vmId} did not answer.`);
@@ -463,18 +466,18 @@ export class OpenCodeServer {
   }
 
   async socket(path: string, browser?: Headers, authenticate = true): Promise<WebSocket> {
-    const url = previewTarget(this.preview, path);
+    const url = previewTarget(this.base, path);
     url.protocol = url.protocol === "https:" ? "wss:" : "ws:";
     try {
-      const headers = this.headers(undefined, authenticate);
-      if (browser) {
-        for (const suffix of ["ticket", "session", "connection", "protocol"]) {
-          const key = "x-opencode-browser-" + suffix;
-          const value = browser.get(key);
-          if (value) headers.set(key, value);
-        }
+      const headers = authenticate ? this.authorizedHeaders : this.previewHeaders;
+      if (!browser) return await this.openSocket(url, headers, 15_000);
+      const forwarded = { ...headers };
+      for (const suffix of ["ticket", "session", "connection", "protocol"]) {
+        const key = "x-opencode-browser-" + suffix;
+        const value = browser.get(key);
+        if (value) forwarded[key] = value;
       }
-      return await this.openSocket(url, Object.fromEntries(headers), 15_000);
+      return await this.openSocket(url, forwarded, 15_000);
     } catch {
       throw new OpenCodeUnreachable(`Cannot open an OpenCode socket on VM ${this.vmId}.`);
     }

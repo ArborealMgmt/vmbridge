@@ -369,6 +369,39 @@ describe("OpenCode gateway", () => {
     expect(await read("/api/info", "replacement")).toBe(200);
   });
 
+  test("a reused HTTP connection rechecks access after rotation and never lends it to another origin", async () => {
+    const { gateway, store, fleet } = setup();
+    const running = await fleet.opencode("vm1");
+    fleet.readyOpenCode = () => running;
+    const ports = new Set<number>();
+    const listener = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      async fetch(request, server) {
+        ports.add(server.requestIP(request)!.port);
+        return (await (gateway.repeat(request) ?? gateway.fetch(request, noUpgrade, undefined, server)))!;
+      },
+    });
+    const check = async (credential: string, origin?: string) => {
+      const headers = { authorization: basic(credential), ...(origin ? { origin } : {}) };
+      const response = await fetch(new URL("/api/info", listener.url), { headers });
+      await response.text();
+      return response.status;
+    };
+    try {
+      expect(await check(projectPassword)).toBe(200);
+      expect(await check(projectPassword)).toBe(200);
+      expect(await check(projectPassword, "https://elsewhere.test")).toBe(403);
+      store.setOpenCodePassword("p1", "changed");
+      expect(await check(projectPassword)).toBe(401);
+      expect(await check("changed")).toBe(200);
+      expect(ports.size).toBe(1);
+      expect(asked).toHaveLength(3);
+    } finally {
+      await listener.stop(true);
+    }
+  });
+
   test("only matching location reads overlap, and a later read reaches OpenCode again", async () => {
     const { gateway, store, fleet } = setup();
     store.addProjectVm("p2", "vm1");
@@ -987,7 +1020,8 @@ describe("OpenCode gateway", () => {
       const headers = { authorization: basic(password), upgrade: "websocket" };
       await gateway.fetch(new Request("http://bridge.test/api/socket", { headers }), (_request, viewer) => {
         viewer.opened({
-          send: () => connected.resolve(),
+          send: () => connected.reject(new Error("Expected a text frame")),
+          sendText: (text) => (text === "connected" ? connected.resolve() : connected.reject(new Error("Unexpected greeting"))),
           close: () => closed.resolve(),
         });
         return undefined;
@@ -1068,6 +1102,7 @@ describe("OpenCode gateway", () => {
     const browser = new Headers({ cookie: "ignored", authorization: basic("ignored"), "x-opencode-browser-other": "ignored" });
     for (const key of ["ticket", "session", "connection", "protocol"]) browser.set("x-opencode-browser-" + key, key);
     await upstream.socket("/api/experimental/browser/tunnel", browser, false).catch(() => {});
+    await upstream.socket("/api/socket").catch(() => {});
     await upstream.socket("/api/experimental/machine/link", undefined, false).catch(() => {});
     expect(seen).toEqual([
       {
@@ -1077,6 +1112,7 @@ describe("OpenCode gateway", () => {
         "x-opencode-browser-connection": "connection",
         "x-opencode-browser-protocol": "protocol",
       },
+      { "x-preview": previewHeader, authorization: basic(vmPassword) },
       { "x-preview": previewHeader },
     ]);
   });

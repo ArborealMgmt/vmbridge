@@ -261,9 +261,15 @@ const logPath = (path: string) => path.replace(/\/[a-z]{2,4}_[\w-]+/g, "/:id");
 
 type ProbeResult = { headers: Headers } & ({ data: Record<string, unknown> } | { bytes: ArrayBuffer });
 
+interface Probe {
+  key: string;
+  readers?: PromiseWithResolvers<ProbeResult | undefined>;
+}
+
 /** Reuse the upstream GET template. A pooled socket alone does not identify a client. */
 interface PreparedRead {
   project: ProjectRow;
+  grant: symbol;
   expires: number;
   server: OpenCodeServer;
   pathname: string;
@@ -316,10 +322,12 @@ export class OpenCodeGateway {
   private readonly tickets = new Map<string, Ticket>();
   private nextTicketExpiry = Infinity;
   // A peer is a lookup hint only. Source ports and even live tunnel connections can be reused.
-  private readonly peers = new Map<string, { digest: string; scope: string | null; project: ProjectRow; identity: Identity }>();
+  private readonly peers = new Map<string, { digest: string; scope: string | null; project: ProjectRow; grant: symbol; identity: Identity }>();
   private readonly credentials = new Map<string, { identity: Identity; grant: symbol }>();
+  // These keys never leave this gateway. Keep only a keyed digest, even for a reused peer.
+  private readonly readSecret = typeof Bun === "undefined" ? null : crypto.getRandomValues(new Uint8Array(32));
   private readonly reads = new Map<string, PreparedRead>();
-  private readonly probes = new WeakMap<OpenCodeServer, { key: string; result: Promise<ProbeResult | undefined>; shared: boolean }>();
+  private readonly probes = new WeakMap<OpenCodeServer, Probe>();
 
   constructor(
     private readonly store: Store,
@@ -441,10 +449,17 @@ export class OpenCodeGateway {
     const peer = remote.address + ":" + remote.port;
     const digest = this.store.encryption.fingerprint(credential);
     const last = this.peers.get(peer);
-    if (last && last.scope === scope && last.digest === digest && last.identity.expires > Date.now() && this.store.project(last.project.id) === last.project) {
+    if (
+      last &&
+      last.scope === scope &&
+      last.digest === digest &&
+      last.identity.expires > Date.now() &&
+      last.grant === this.store.openCodeGrant(last.project.id) &&
+      this.store.project(last.project.id) === last.project
+    ) {
       return last.identity;
     }
-    const identity = this.identify(scope, credential);
+    const identity = this.identify(scope, credential, digest);
     if (!identity) return null;
     const project = this.store.project(identity.projectId);
     if (!project) return null;
@@ -455,22 +470,22 @@ export class OpenCodeGateway {
       this.peers.delete(drop);
     }
     this.connectionsFor(project.id).peers.add(peer);
-    this.peers.set(peer, { digest, scope, project, identity });
+    this.peers.set(peer, { digest, scope, project, identity, grant: this.store.openCodeGrant(project.id) });
     return identity;
   }
 
   /** Cache only verified fingerprints. A connection can carry different credentials and projects. */
-  private identify(projectId: string | null, credential: string) {
+  private identify(projectId: string | null, credential: string, digest?: string) {
     // Root passwords already use Store's fingerprint index, including its ordering for duplicate passwords.
     if (projectId === null && !credential.startsWith("vmb1.")) return authenticate(this.store, null, credential);
-    const key = this.store.encryption.fingerprint(credential);
+    const key = digest ?? this.store.encryption.fingerprint(credential);
     const cached = this.credentials.get(key);
     if (cached && cached.grant === this.store.openCodeGrant(cached.identity.projectId) && cached.identity.expires > Date.now()) {
       if (projectId === null || projectId === cached.identity.projectId) return cached.identity;
     }
     const identity = authenticate(this.store, projectId, credential);
     if (identity) {
-      if (this.credentials.size >= 256) this.credentials.delete(this.credentials.keys().next().value!);
+      if (this.credentials.size >= 1024) this.credentials.delete(this.credentials.keys().next().value!);
       this.credentials.set(key, { identity, grant: this.store.openCodeGrant(identity.projectId) });
     }
     return identity;
@@ -488,13 +503,14 @@ export class OpenCodeGateway {
   private readKey(request: Request) {
     if (request.method !== "GET" || !request.headers.has("authorization") || request.url.includes("?") || request.url.length > 2048) return;
     // Only retain headers needed by ordinary clients. Never cache cookies or extension headers.
-    const fields = [...request.headers];
-    let hasCredential = false;
-    for (const [name, value] of fields) {
-      if (!readHeaders.has(name) || value.length > 2048) return;
-      if (name === "authorization") hasCredential = true;
+    const fields = this.readSecret ? request.headers.toJSON() : Object.fromEntries(request.headers);
+    const names = Object.keys(fields);
+    if (!fields.authorization || (this.readSecret && names.length !== request.headers.count)) return;
+    for (const name of names) {
+      if (!readHeaders.has(name) || fields[name]!.length > 2048) return;
     }
-    if (hasCredential) return this.store.encryption.fingerprint(JSON.stringify([request.url, fields]));
+    const input = JSON.stringify([request.url, fields]);
+    return this.readSecret ? new Bun.CryptoHasher("sha256", this.readSecret).update(input).digest("hex") : this.store.encryption.fingerprint(input);
   }
 
   /** Before parsing a URL or decoding Basic auth, try an exact match against a previously authorized GET. */
@@ -502,7 +518,8 @@ export class OpenCodeGateway {
     if (!this.reads.size) return;
     const key = this.readKey(request);
     const read = key && this.reads.get(key);
-    if (!read || read.expires <= Date.now() || this.store.project(read.project.id) !== read.project) return;
+    if (!read || read.expires <= Date.now() || read.grant !== this.store.openCodeGrant(read.project.id) || this.store.project(read.project.id) !== read.project)
+      return;
     const { vmId } = read.server;
     if (this.fleet.readyOpenCode(vmId) !== read.server) return;
     if (this.waiting.has(vmId)) return;
@@ -823,7 +840,7 @@ export class OpenCodeGateway {
       if (this.reads.has(key)) this.dropRead(key);
       else if (this.reads.size >= 1024) this.dropRead(this.reads.keys().next().value!);
       this.connectionsFor(project.id).reads.add(key);
-      const read = { project, server, pathname, address, worktree: target.worktree, expires: identity.expires, get, probeKey };
+      const read = { project, grant, server, pathname, address, worktree: target.worktree, expires: identity.expires, get, probeKey };
       this.reads.set(key, read);
       return this.prepared(request, read, seen);
     }
@@ -1210,22 +1227,23 @@ export class OpenCodeGateway {
     const { server, project, pathname, address, get } = read;
     const pending = this.probes.get(server);
     if (!pending) {
-      const { promise, resolve } = Promise.withResolvers<ProbeResult | undefined>();
-      this.probes.set(server, { key, result: promise, shared: false });
+      const probe: Probe = { key };
+      this.probes.set(server, probe);
       try {
-        return await this.forward(request, project.id, server, pathname, seen, { address, get, publish: resolve });
+        return await this.forward(request, project.id, server, pathname, seen, { address, get, probe });
       } finally {
         this.probes.delete(server);
-        resolve(undefined);
+        probe.readers?.resolve(undefined);
       }
     }
     if (pending.key === key) {
-      pending.shared = true;
+      // A single reader can stream directly. Allocate a shared result only on overlap.
+      const readers = (pending.readers ??= Promise.withResolvers<ProbeResult | undefined>());
       const signal = AbortSignal.any([request.signal, this.endSignal(server.vmId), this.connectionsFor(project.id).end.signal]);
       const stopped = Promise.withResolvers<void>();
       const stop = () => stopped.resolve();
       signal.addEventListener("abort", stop, { once: true });
-      const shared = signal.aborted ? undefined : await Promise.race([pending.result, stopped.promise]);
+      const shared = signal.aborted ? undefined : await Promise.race([readers.promise, stopped.promise]);
       signal.removeEventListener("abort", stop);
       if (signal.aborted || read.expires <= Date.now()) return unauthorized(request);
       if (shared) {
@@ -1247,9 +1265,9 @@ export class OpenCodeGateway {
       authenticateVm = true,
       address,
       get,
-      publish,
+      probe,
       signal: client = request.signal,
-    }: { authenticateVm?: boolean; address?: string; get?: PreparedRead["get"]; publish?: (info: ProbeResult) => void; signal?: AbortSignal } = {},
+    }: { authenticateVm?: boolean; address?: string; get?: PreparedRead["get"]; probe?: Probe; signal?: AbortSignal } = {},
   ) {
     const { vmId } = server;
     const projectEnd = this.connectionsFor(projectId).end;
@@ -1298,14 +1316,14 @@ export class OpenCodeGateway {
     if (address && upstream.ok) {
       const data = (await upstream.json()) as Record<string, unknown>;
       if (signal.aborted) return unauthorized(request);
-      publish?.({ data, headers: answer });
+      probe?.readers?.resolve({ data, headers: answer });
       return Response.json({ ...data, urls: [address] }, { headers: answer });
     }
     // Location is a small JSON document. Keep its bytes intact, including any fields added by OpenCode.
-    if (publish && this.probes.get(server)?.shared && upstream.status === 200 && answer.get("content-type")?.startsWith("application/json")) {
+    if (probe?.readers && upstream.status === 200 && answer.get("content-type")?.startsWith("application/json")) {
       const bytes = await upstream.arrayBuffer();
       if (signal.aborted) return unauthorized(request);
-      publish({ bytes, headers: answer });
+      probe.readers.resolve({ bytes, headers: answer });
       return new Response(bytes, { headers: answer });
     }
     if (passthrough) return upstream;

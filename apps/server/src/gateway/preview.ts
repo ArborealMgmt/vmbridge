@@ -60,7 +60,8 @@ export function previewRelay(open: () => Promise<WebSocket | null>, ended: () =>
           // Listeners, not onmessage and onclose, which Workers' WebSocket lacks.
           opened.addEventListener("message", (event: MessageEvent<unknown>) => {
             const data = payload(event.data);
-            if (data !== null) client?.send(data);
+            if (typeof data === "string" && client?.sendText) client.sendText(data);
+            else if (data !== null) client?.send(data);
           });
           opened.addEventListener("close", (event: CloseEvent) => end(sendable(event.code) ? event.code : 1011, event.reason));
           opened.addEventListener("error", () => end(1011, "Ended"));
