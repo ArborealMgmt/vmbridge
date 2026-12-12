@@ -41,13 +41,16 @@ export function previewRelay(open: () => Promise<WebSocket | null>, ended: () =>
   const end = (code: number, reason: string) => {
     if (done) return;
     done = true;
+    viewer.received = () => {};
     ended();
     vm?.close();
     client?.close(code, reason);
+    client = undefined;
   };
 
   const viewer: Viewer = {
     opened: (socket) => {
+      if (done) return socket.close(1001, "Ended");
       client = socket;
       open().then(
         (opened) => {

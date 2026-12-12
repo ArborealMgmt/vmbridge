@@ -234,12 +234,10 @@ async function handshake(body: ReadableStream<Uint8Array>) {
 
 /** An OpenCode event stream VM Bridge holds for a client, across its VM's sleeps. */
 interface HeldStream {
-  projectId: string;
   vmId: string;
   clientId?: string;
   upstreamId?: string;
   spaces: Set<string>;
-  attached(): boolean;
   /** Resolves once the stream gets the VM's events, or has closed because it could not. */
   attach(server: OpenCodeServer): Promise<void>;
   close(): void;
@@ -260,7 +258,12 @@ async function within<T>(promise: Promise<T>, ms: number): Promise<T | null> {
 /** A path as the log shows it, with OpenCode's IDs, such as ses_..., folded. */
 const logPath = (path: string) => path.replace(/\/[a-z]{2,4}_[\w-]+/g, "/:id");
 
-/** Reuse the upstream GET, never its response. A pooled socket alone does not identify a client. */
+interface ServerInfo {
+  data: Record<string, unknown>;
+  headers: Headers;
+}
+
+/** Reuse the upstream GET template. A pooled socket alone does not identify a client. */
 interface PreparedRead {
   project: ProjectRow;
   expires: number;
@@ -268,7 +271,21 @@ interface PreparedRead {
   pathname: string;
   worktree: Worktree | null;
   address: string;
+  infoKey?: string;
   get: (signal: AbortSignal) => Promise<Response>;
+}
+
+interface Relay {
+  vmId: string;
+  end(code: number, reason: string): void;
+}
+
+/** One password grant covers a project's requests, paired sessions and ticketed connections. */
+interface Connections {
+  end: AbortController;
+  streams: Set<HeldStream>;
+  relays: Set<Relay>;
+  reads: Set<string>;
 }
 
 interface Seen {
@@ -286,8 +303,10 @@ interface Seen {
 export class OpenCodeGateway {
   /** Aborted as a VM goes offline, ending every request and event stream open to its OpenCode. */
   private readonly ends = new Map<string, AbortController>();
-  private readonly relays = new Set<{ projectId: string; vmId: string; end: (code: number, reason: string) => void }>();
-  private readonly held = new Set<HeldStream>();
+  private readonly relays = new Set<Relay>();
+  private readonly connections = new Map<string, Connections>();
+  /** Only streams that must attach before the next prompt. Active subscribers cost nothing on a request. */
+  private readonly waiting = new Map<string, Set<HeldStream>>();
   private readonly hosts = new WeakMap<readonly ProjectRow[], Map<string, string>>();
   private readonly touched = new Map<string, number>();
   /** When each worktree's use was last noted, by `<project>/<name>`. */
@@ -297,7 +316,7 @@ export class OpenCodeGateway {
   private readonly tickets = new Map<string, Ticket>();
   private readonly credentials = new Map<string, { identity: Identity; grant: symbol }>();
   private readonly reads = new Map<string, PreparedRead>();
-  private readonly projectEnds = new Map<string, AbortController>();
+  private readonly probes = new WeakMap<OpenCodeServer, { key: string; result: Promise<ServerInfo | undefined> }>();
 
   constructor(
     private readonly store: Store,
@@ -313,10 +332,26 @@ export class OpenCodeGateway {
     private readonly wakeWaitMs = 90_000,
   ) {
     fleet.on("offline", (vmId) => this.end(vmId, "The VM went to sleep"));
+    store.on("openCodeRevoked", (projectId) => this.disconnect(projectId));
+  }
+
+  private connectionsFor(projectId: string) {
+    let active = this.connections.get(projectId);
+    if (!active) {
+      active = { end: new AbortController(), streams: new Set(), relays: new Set(), reads: new Set() };
+      this.connections.set(projectId, active);
+    }
+    return active;
+  }
+
+  private dropRead(key: string) {
+    const read = this.reads.get(key);
+    if (read) this.connections.get(read.project.id)?.reads.delete(key);
+    this.reads.delete(key);
   }
 
   private end(vmId: string, reason: string) {
-    for (const [key, read] of this.reads) if (read.server.vmId === vmId) this.reads.delete(key);
+    for (const [key, read] of this.reads) if (read.server.vmId === vmId) this.dropRead(key);
     this.ends.get(vmId)?.abort();
     this.ends.delete(vmId);
     for (const relay of this.relays) if (relay.vmId === vmId) relay.end(1001, reason);
@@ -333,12 +368,15 @@ export class OpenCodeGateway {
 
   /** Ends a project's open OpenCode connections, as after its password changed. */
   disconnect(projectId: string) {
-    for (const [key, read] of this.reads) if (read.project.id === projectId) this.reads.delete(key);
-    this.projectEnds.get(projectId)?.abort();
-    this.projectEnds.delete(projectId);
-    for (const relay of this.relays) if (relay.projectId === projectId) relay.end(1001, "The password changed");
+    const active = this.connections.get(projectId);
+    if (active) {
+      this.connections.delete(projectId);
+      active.end.abort();
+      for (const key of active.reads) this.reads.delete(key);
+      for (const relay of active.relays) relay.end(1001, "Project access changed");
+      for (const stream of active.streams) stream.close();
+    }
     for (const [key, ticket] of this.tickets) if (ticket.projectId === projectId) this.tickets.delete(key);
-    for (const stream of this.held) if (stream.projectId === projectId) stream.close();
     for (const [code, pairing] of this.pairings) if (pairing.projectId === projectId) this.pairings.delete(code);
   }
 
@@ -409,8 +447,8 @@ export class OpenCodeGateway {
     // Only retain headers needed by ordinary clients. Never cache cookies or extension headers.
     const fields = [...request.headers];
     let hasCredential = false;
-    for (const [name] of fields) {
-      if (!readHeaders.has(name)) return;
+    for (const [name, value] of fields) {
+      if (!readHeaders.has(name) || value.length > 2048) return;
       if (name === "authorization") hasCredential = true;
     }
     if (hasCredential) return this.store.encryption.fingerprint(JSON.stringify([request.url, fields]));
@@ -424,7 +462,7 @@ export class OpenCodeGateway {
     if (!read || read.expires <= Date.now() || this.store.project(read.project.id) !== read.project) return;
     const { vmId } = read.server;
     if (this.fleet.readyOpenCode(vmId) !== read.server) return;
-    for (const stream of this.held) if (stream.vmId === vmId && !stream.attached()) return;
+    if (this.waiting.has(vmId)) return;
     return this.repeatRead(request, read);
   }
 
@@ -434,7 +472,7 @@ export class OpenCodeGateway {
     let response: Response;
     try {
       if (read.worktree) this.noteUse(read.project.id, read.worktree.name, request, read.pathname);
-      response = await this.forward(request, read.project.id, read.server, read.pathname, seen, read);
+      response = await this.prepared(request, read, seen);
     } catch (error) {
       response = this.failure(error, seen);
     }
@@ -679,10 +717,8 @@ export class OpenCodeGateway {
     if (!info) folder ??= this.store.project(project.id)?.vms.find((entry) => entry.vmId === vmId)?.checkoutPath ?? null;
     const path = folder && !info ? this.atFolder(target.path, folder) : target.path;
     // A prompt that woke the VM makes events the clients' held streams must see, so they reach OpenCode first.
-    if (this.held.size) {
-      const waiting = [...this.held].filter((stream) => stream.vmId === vmId && !stream.attached()).map((stream) => stream.attach(server));
-      if (waiting.length > 0) await within(Promise.all(waiting), attachWaitMs);
-    }
+    const waiting = this.waiting.get(vmId);
+    if (waiting) await within(Promise.all(Array.from(waiting, (stream) => stream.attach(server))), attachWaitMs);
     // Credentials can rotate during a long wake. Check again before opening either transport.
     if (grant !== this.store.openCodeGrant(project.id) || (identity && identity.expires <= Date.now())) {
       seen.refusal = "wrong password";
@@ -708,6 +744,7 @@ export class OpenCodeGateway {
         .clone()
         .json()
         .catch(() => null);
+      if (grant !== this.store.openCodeGrant(project.id)) return unauthorized(request);
       if (body && typeof body === "object" && !Array.isArray(body) && !("parentID" in body && body.parentID) && !("location" in body && body.location)) {
         request = new Request(request, { body: JSON.stringify({ ...body, location: { directory: folder } }) });
       }
@@ -717,10 +754,16 @@ export class OpenCodeGateway {
     }
     const key = identity && waking && placed === vmId ? this.readKey(request) : undefined;
     if (key && identity) {
-      const get = server.prepareRead(path, this.forwardHeaders(request));
-      if (this.reads.size >= 64) this.reads.delete(this.reads.keys().next().value!);
-      this.reads.set(key, { project, server, pathname, address, worktree: target.worktree, expires: identity.expires, get });
-      return this.forward(request, project.id, server, path, seen, { address, get });
+      const headers = this.forwardHeaders(request);
+      const infoKey = address && path === "/api/info" ? JSON.stringify([...headers]) : undefined;
+      const get = server.prepareRead(path, headers);
+      // Bound retained request templates while allowing a busy gateway to keep one per active client.
+      if (this.reads.has(key)) this.dropRead(key);
+      else if (this.reads.size >= 1024) this.dropRead(this.reads.keys().next().value!);
+      this.connectionsFor(project.id).reads.add(key);
+      const read = { project, server, pathname, address, worktree: target.worktree, expires: identity.expires, get, infoKey };
+      this.reads.set(key, read);
+      return this.prepared(request, read, seen);
     }
     const response = await this.forward(request, project.id, server, path, seen, { authenticateVm: !ticketedRequest, address });
     if (identity && response.ok && request.method === "POST" && issuesTicket.test(pathname)) {
@@ -751,11 +794,14 @@ export class OpenCodeGateway {
 
   // A held connection outlives the upstream subscription. Translate only the ID for this project and VM.
   private async subscription(request: Request, projectId: string, vmId: string, server: OpenCodeServer, path: string, seen: Seen, subscribe: boolean) {
+    const access = this.connectionsFor(projectId).end.signal;
     const body = (await request
       .clone()
       .json()
       .catch(() => null)) as { stream?: string; spaces?: unknown[] } | null;
-    const stream = body?.stream && [...this.held].find((item) => item.projectId === projectId && item.vmId === vmId && item.clientId === body.stream);
+    if (access.aborted) return unauthorized(request);
+    const streams = this.connections.get(projectId)?.streams;
+    const stream = body?.stream && streams && [...streams].find((item) => item.vmId === vmId && item.clientId === body.stream);
     if (!stream || !body || !Array.isArray(body.spaces)) return problem(400, "Unknown event stream");
     if (!stream.upstreamId) return tryAgain("The event stream is connecting.");
     const mapped = new Request(request, { body: JSON.stringify({ ...body, stream: stream.upstreamId }) });
@@ -782,6 +828,19 @@ export class OpenCodeGateway {
     /** Ends the VM's stream while this one gets it. */
     let upstream: AbortController | null = null;
     let attaching: Promise<void> | null = null;
+    const streams = this.connectionsFor(projectId).streams;
+    const wait = () => {
+      let waiting = this.waiting.get(vmId);
+      if (!waiting) {
+        waiting = new Set();
+        this.waiting.set(vmId, waiting);
+      }
+      waiting.add(stream);
+    };
+    const unqueue = () => {
+      const waiting = this.waiting.get(vmId);
+      if (waiting?.delete(stream) && !waiting.size) this.waiting.delete(vmId);
+    };
     const send = (frame: string | Uint8Array) => {
       if (!closed) controller?.enqueue(typeof frame === "string" ? encoder.encode(frame) : frame);
     };
@@ -798,7 +857,8 @@ export class OpenCodeGateway {
       closed = true;
       clearInterval(heartbeat);
       upstream?.abort();
-      this.held.delete(stream);
+      streams.delete(stream);
+      unqueue();
       // Already closed when the client went away first.
       try {
         controller?.close();
@@ -815,6 +875,7 @@ export class OpenCodeGateway {
         return close();
       }
       upstream = ending;
+      unqueue();
       clearTimeout(fallback);
       const event = JSON.parse(first.text.slice("data:".length)) as { type: string; data?: { stream?: string } };
       if (event.type !== "server.connected") return close();
@@ -853,6 +914,7 @@ export class OpenCodeGateway {
         stream.upstreamId = undefined;
         // Never splice a new stream or heartbeat onto a truncated event.
         if (!slept.aborted || breaks < 2) close();
+        else if (!closed) wait();
       })();
     };
     const attach = (server: OpenCodeServer) => {
@@ -875,8 +937,9 @@ export class OpenCodeGateway {
       send(": heartbeat\n\n");
       join();
     }, heartbeatMs);
-    const stream: HeldStream = { projectId, vmId, spaces: new Set(), attached: () => upstream !== null, attach, close };
-    this.held.add(stream);
+    const stream: HeldStream = { vmId, spaces: new Set(), attach, close };
+    streams.add(stream);
+    wait();
     request.signal.addEventListener("abort", close, { once: true });
     const body = new ReadableStream<Uint8Array>({
       start: (started) => {
@@ -945,7 +1008,9 @@ export class OpenCodeGateway {
    * It is not recorded as traffic: a dev server's page loads hundreds of files.
    */
   private async devServer(request: Request, relay: WatchUpgrade, projectId: string, vmId: string, port: number, path: string) {
+    const access = this.connectionsFor(projectId).end.signal;
     const preview = await this.fleet.portPreview(vmId, port);
+    if (access.aborted) return unauthorized(request);
     if (!preview) return tryAgain("This worktree's VM is asleep. A prompt in OpenCode wakes it.");
     const target = previewTarget(preview, path);
     const own = Object.entries(preview.headers ?? {});
@@ -986,7 +1051,7 @@ export class OpenCodeGateway {
         headers,
         ...(hasBody ? { body: request.body, duplex: "half" } : {}),
         redirect: "manual",
-        signal: AbortSignal.any([request.signal, this.endSignal(vmId)]),
+        signal: AbortSignal.any([request.signal, this.endSignal(vmId), access]),
       });
     } catch {
       // The error could name the preview's address.
@@ -1048,6 +1113,40 @@ export class OpenCodeGateway {
     return headers;
   }
 
+  /** Concurrent clients can probe the same VM. Share only an in-flight, identical upstream info
+   * request, after each client authenticated. Every caller still gets its own public project URL. */
+  private prepared(request: Request, read: PreparedRead, seen: Seen) {
+    if (read.infoKey) return this.info(request, read, seen, read.infoKey);
+    return this.forward(request, read.project.id, read.server, read.pathname, seen, read);
+  }
+
+  private async info(request: Request, read: PreparedRead, seen: Seen, key: string) {
+    const { server, project, pathname, address, get } = read;
+    const pending = this.probes.get(server);
+    if (!pending) {
+      const { promise, resolve } = Promise.withResolvers<ServerInfo | undefined>();
+      this.probes.set(server, { key, result: promise });
+      try {
+        return await this.forward(request, project.id, server, pathname, seen, { address, get, publish: resolve });
+      } finally {
+        this.probes.delete(server);
+        resolve(undefined);
+      }
+    }
+    if (pending.key === key) {
+      const signal = AbortSignal.any([request.signal, this.endSignal(server.vmId), this.connectionsFor(project.id).end.signal]);
+      const stopped = Promise.withResolvers<void>();
+      const stop = () => stopped.resolve();
+      signal.addEventListener("abort", stop, { once: true });
+      const shared = signal.aborted ? undefined : await Promise.race([pending.result, stopped.promise]);
+      signal.removeEventListener("abort", stop);
+      if (signal.aborted || read.expires <= Date.now()) return unauthorized(request);
+      if (shared) return Response.json({ ...shared.data, urls: [address] }, { headers: shared.headers });
+    }
+    // A cancelled probe or a non-success reply belongs only to the caller that made it.
+    return this.forward(request, project.id, server, pathname, seen, read);
+  }
+
   private async forward(
     request: Request,
     projectId: string,
@@ -1058,15 +1157,12 @@ export class OpenCodeGateway {
       authenticateVm = true,
       address,
       get,
+      publish,
       signal: client = request.signal,
-    }: { authenticateVm?: boolean; address?: string; get?: PreparedRead["get"]; signal?: AbortSignal } = {},
+    }: { authenticateVm?: boolean; address?: string; get?: PreparedRead["get"]; publish?: (info: ServerInfo) => void; signal?: AbortSignal } = {},
   ) {
     const { vmId } = server;
-    let projectEnd = this.projectEnds.get(projectId);
-    if (!projectEnd) {
-      projectEnd = new AbortController();
-      this.projectEnds.set(projectId, projectEnd);
-    }
+    const projectEnd = this.connectionsFor(projectId).end;
     const signal = AbortSignal.any([client, this.endSignal(vmId), projectEnd.signal]);
     // OpenCode's terminal app gives up on an event stream that shows no event within 2 seconds, which starting OpenCode
     // after a wake takes longer than. Asking for it would only fail, so the VM is not asked.
@@ -1111,6 +1207,8 @@ export class OpenCodeGateway {
     if (!answer.has("cache-control")) answer.set("cache-control", "no-store");
     if (address && upstream.ok) {
       const data = (await upstream.json()) as Record<string, unknown>;
+      if (signal.aborted) return unauthorized(request);
+      publish?.({ data, headers: answer });
       return Response.json({ ...data, urls: [address] }, { headers: answer });
     }
     if (passthrough) return upstream;
@@ -1118,19 +1216,17 @@ export class OpenCodeGateway {
   }
 
   private socket(request: Request, relay: WatchUpgrade, projectId: string, vmId: string, open: () => Promise<WebSocket>, seen: Seen) {
-    const stream = {
-      projectId,
-      vmId,
-      ...previewRelay(
-        open,
-        () => this.relays.delete(stream),
-        () => this.touch(vmId),
-      ),
+    const relays = this.connectionsFor(projectId).relays;
+    const remove = () => {
+      this.relays.delete(stream);
+      relays.delete(stream);
     };
+    const stream = { vmId, ...previewRelay(open, remove, () => this.touch(vmId)) };
+    relays.add(stream);
     this.relays.add(stream);
     const upgraded = relay(request, stream.viewer);
     if (upgraded !== null) return upgraded;
-    this.relays.delete(stream);
+    remove();
     seen.failure = "not a WebSocket upgrade";
     return problem(400, "Send a WebSocket upgrade.");
   }

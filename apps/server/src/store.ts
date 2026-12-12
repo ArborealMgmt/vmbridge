@@ -1,3 +1,4 @@
+import { EventEmitter } from "node:events";
 import type { Sql } from "./sql.ts";
 import type { ProviderId, SpotCapacity, VmSize, VmState } from "@vmbridge/contracts";
 import { Encryption } from "./encryption.ts";
@@ -170,16 +171,18 @@ function assignments<T extends object>(fields: Record<string, string>, update: T
 }
 
 /** Typed access to fleet, project, and routing tables. */
-export class Store {
+export class Store extends EventEmitter<{ openCodeRevoked: [projectId: string] }> {
   /** Projects are read on every routed frame for path rewriting, so they are kept in memory. */
   private projectCache: { rows: ProjectRow[]; byId: Map<string, ProjectRow> } | null = null;
   private readonly openCodeGrants = new Map<string, symbol>();
-  private openCodeOwners: Map<string, string> | null = null;
+  private openCodeOwners: { byPassword: Map<string, string>; byProject: Map<string, string> } | null = null;
 
   constructor(
     readonly db: Sql,
     readonly encryption: Encryption,
-  ) {}
+  ) {
+    super();
+  }
 
   vms(): VmRow[] {
     return this.db.all<StoredVm>(`SELECT ${vmColumns} FROM vms ORDER BY created_at`)
@@ -300,8 +303,10 @@ export class Store {
   /** Forgets a VM. Its projects stay, on their other VMs or a fresh one next time they are used. */
   deleteVm(id: string) {
     // Its project_vms rows go with it (ON DELETE CASCADE).
+    const projects = this.vmProjects(id);
     this.db.run("DELETE FROM vms WHERE id = ?", id);
     this.projectCache = null;
+    for (const { projectId } of projects) this.revokeOpenCode(projectId);
   }
 
   private projectIndex() {
@@ -349,17 +354,19 @@ export class Store {
   /** Root requests have no project ID. Index only keyed fingerprints of configured passwords, never client input. */
   openCodeProject(password: string) {
     if (!this.openCodeOwners) {
-      const owners = new Map<string, string>();
+      const byPassword = new Map<string, string>();
+      const byProject = new Map<string, string>();
       const rows = this.db.all<{ id: string; sealed: string }>(
         "SELECT id, opencode_password AS sealed FROM projects WHERE opencode_password IS NOT NULL ORDER BY created_at",
       );
       for (const { id, sealed } of rows) {
         const fingerprint = this.encryption.fingerprint(this.encryption.open(sealed, `project:${id}:opencodePassword`));
-        if (!owners.has(fingerprint)) owners.set(fingerprint, id);
+        byProject.set(id, fingerprint);
+        if (!byPassword.has(fingerprint)) byPassword.set(fingerprint, id);
       }
-      this.openCodeOwners = owners;
+      this.openCodeOwners = { byPassword, byProject };
     }
-    return this.openCodeOwners.get(this.encryption.fingerprint(password)) ?? null;
+    return this.openCodeOwners.byPassword.get(this.encryption.fingerprint(password)) ?? null;
   }
 
   /** After authentication, a wake or ticket exchange can check for rotation without decrypting the password again. */
@@ -374,11 +381,38 @@ export class Store {
 
   setOpenCodePassword(projectId: string, password: string | null) {
     const sealed = password && this.encryption.seal(password, `project:${projectId}:opencodePassword`);
-    this.db.run("UPDATE projects SET opencode_password = ? WHERE id = ?", sealed, projectId);
+    if (!this.db.run("UPDATE projects SET opencode_password = ? WHERE id = ?", sealed, projectId)) return;
+    this.updateOpenCodeOwner(projectId, password);
+    this.revokeOpenCode(projectId);
+  }
+
+  /** Once warm, changing one password should never decrypt all the other projects' passwords. */
+  private updateOpenCodeOwner(projectId: string, password: string | null) {
+    if (!this.openCodeOwners) return;
+    const { byPassword, byProject } = this.openCodeOwners;
+    const next = password ? this.encryption.fingerprint(password) : null;
+    const previous = byProject.get(projectId);
+    if (next === previous) return;
+    // A shared password uses the oldest project's route. Recompute that order only on collisions.
+    if (byPassword.size !== byProject.size || (next && byPassword.has(next))) {
+      this.openCodeOwners = null;
+      this.projectCache = null;
+      return;
+    }
+    if (previous) byPassword.delete(previous);
+    if (next) {
+      byPassword.set(next, projectId);
+      byProject.set(projectId, next);
+    } else byProject.delete(projectId);
+  }
+
+  private revokeOpenCode(projectId: string) {
     this.openCodeGrants.delete(projectId);
-    this.openCodeOwners = null;
-    // Prepared reads use project row identity. Rotation can also change who owns a root password.
-    this.projectCache = null;
+    this.emit("openCodeRevoked", projectId);
+  }
+
+  private vmProjects(vmId: string) {
+    return this.db.all<{ projectId: string }>("SELECT project_id AS projectId FROM project_vms WHERE vm_id = ?", vmId);
   }
 
   /** Adds a VM to a project, after its existing ones. */
@@ -388,8 +422,11 @@ export class Store {
   }
 
   setCheckout(projectId: string, vmId: string, checkoutPath: string) {
+    const previous = this.db.one<{ path: string | null }>("SELECT checkout_path AS path FROM project_vms WHERE project_id = ? AND vm_id = ?", projectId, vmId);
     this.db.run("UPDATE project_vms SET checkout_path = ? WHERE project_id = ? AND vm_id = ?", checkoutPath, projectId, vmId);
     this.projectCache = null;
+    // Initial placement completes a pending request. Only a replacement invalidates an existing route.
+    if (previous?.path && previous.path !== checkoutPath) this.revokeOpenCode(projectId);
   }
 
   /** Notes a worktree, unless it is noted already. `at` is when it was made and last used, now unless given. */
@@ -441,15 +478,17 @@ export class Store {
 
   /** Takes a VM away from every project it held, such as when the provider lost it. */
   removeVmFromProjects(vmId: string) {
+    const projects = this.vmProjects(vmId);
     this.db.run("DELETE FROM project_vms WHERE vm_id = ?", vmId);
     this.projectCache = null;
+    for (const { projectId } of projects) this.revokeOpenCode(projectId);
   }
 
   deleteProject(id: string) {
     this.db.run("DELETE FROM projects WHERE id = ?", id);
-    this.openCodeGrants.delete(id);
-    this.openCodeOwners = null;
     this.projectCache = null;
+    this.updateOpenCodeOwner(id, null);
+    this.revokeOpenCode(id);
   }
 
   snapshot<T>(vmId: string, kind: SnapshotKind): T | null {

@@ -288,7 +288,6 @@ export class Admin {
       if (!password || renew) {
         password = newToken();
         store.setOpenCodePassword(id, password);
-        if (renew) this.deps.opencode.disconnect(id);
       }
       const { addresses } = await this.deps.network.info(request);
       const urls = addresses.map((address) => ({ ...address, url: `${address.url}${openCodePrefix}${id}` }));

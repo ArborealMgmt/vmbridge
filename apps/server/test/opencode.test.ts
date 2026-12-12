@@ -23,8 +23,9 @@ let upstreamStatus = 200;
 const vm = Bun.serve({
   port: 0,
   hostname: "127.0.0.1",
-  async fetch(request) {
+  async fetch(request, server) {
     const url = new URL(request.url);
+    if (url.pathname === "/api/socket" && server.upgrade(request)) return;
     asked.push({ path: url.pathname + url.search, headers: request.headers });
     if (url.pathname === "/api/info" && url.searchParams.has("probe")) {
       return Response.json({ version: openCodeCliVersion, pid: 123, urls: [url.origin] });
@@ -34,6 +35,16 @@ const vm = Bun.serve({
     }
     if (url.pathname === "/api/experimental/space/subscribe" || (request.method === "POST" && url.pathname === "/api/session")) {
       return Response.json(await request.json());
+    }
+    if (url.pathname === "/api/download") {
+      return new Response(
+        new ReadableStream<Uint8Array>({
+          start(controller) {
+            controller.enqueue(new Uint8Array([1]));
+            request.signal.addEventListener("abort", () => controller.close(), { once: true });
+          },
+        }),
+      );
     }
     if (url.pathname === "/api/event") {
       // Two of OpenCode's events, the first split across chunks. With `hold`, the stream stays open after them.
@@ -52,6 +63,14 @@ const vm = Bun.serve({
       );
     }
     return Response.json({ path: url.pathname }, { status: upstreamStatus, headers: { "set-cookie": `session=${vmPassword}` } });
+  },
+  websocket: {
+    open(socket) {
+      socket.send("connected");
+    },
+    message(socket, message) {
+      socket.send(message);
+    },
   },
 });
 afterAll(() => vm.stop(true));
@@ -293,6 +312,30 @@ describe("OpenCode gateway", () => {
     store.setOpenCodePassword("p1", "new-password");
     expect(await check("/api/info", token)).toBe(401);
     expect(await check("/opencode/p1/api/info", projectPassword)).toBe(401);
+    expect(asked).toHaveLength(3);
+  });
+
+  test("only simultaneous, matching VM info probes share work and each client gets its own project URL", async () => {
+    const { gateway, store, fleet } = setup();
+    store.addProjectVm("p2", "vm1");
+    for (const id of ["p1", "p2"]) store.setCheckout(id, "vm1", "/workspace/" + id);
+    const running = await fleet.opencode("vm1");
+    fleet.readyOpenCode = () => running;
+    const info = (password: string, accept = "application/json") => {
+      const request = new Request("http://bridge.test/api/info", { headers: { authorization: basic(password), accept } });
+      return gateway.repeat(request) ?? gateway.fetch(request, noUpgrade);
+    };
+    const [a, b, different, denied] = await Promise.all([info(projectPassword), info("other-pass"), info("other-pass", "*/*"), info("wrong")]);
+    expect(asked).toHaveLength(2);
+    expect(await a!.json()).toMatchObject({ urls: ["http://bridge.test/opencode/p1"] });
+    expect(await b!.json()).toMatchObject({ urls: ["http://bridge.test/opencode/p2"] });
+    expect(different?.status).toBe(200);
+    expect(denied?.status).toBe(401);
+    const first = info(projectPassword);
+    const second = info("other-pass");
+    store.setOpenCodePassword("p2", null);
+    expect((await second)?.status).toBe(401);
+    expect((await first)?.status).toBe(200);
     expect(asked).toHaveLength(3);
   });
 
@@ -744,7 +787,77 @@ describe("OpenCode gateway", () => {
     expect((await send(gateway, path)).status).toBe(401);
   });
 
-  test("a ticket cannot outlive its project password, even before the gateway closes open connections", async () => {
+  test("rotating a password closes its paired socket and held stream within 500 ms, leaving other projects connected", async () => {
+    const { store, gateway } = setup();
+    store.addProjectVm("p2", "vm1");
+    const open = async (password: string) => {
+      const connected = Promise.withResolvers<void>();
+      const closed = Promise.withResolvers<void>();
+      const headers = { authorization: basic(password), upgrade: "websocket" };
+      await gateway.fetch(new Request("http://bridge.test/api/socket", { headers }), (_request, viewer) => {
+        viewer.opened({
+          send: () => connected.resolve(),
+          close: () => closed.resolve(),
+        });
+        return undefined;
+      });
+      await connected.promise;
+      return closed;
+    };
+    const session = issueSession(projectPassword, "p1", null);
+    const one = await open(session);
+    const two = await open("other-pass");
+    const events = await send(gateway, "/api/event?hold", { headers: { authorization: basic(projectPassword) } });
+    const reader = events.body!.getReader();
+    await reader.read();
+    const drained = (async () => {
+      while (!(await reader.read()).done) continue;
+    })();
+    let otherClosed = false;
+    void two.promise.then(() => (otherClosed = true));
+    try {
+      const until = Bun.sleep(500).then(() => false);
+      store.setOpenCodePassword("p1", "replacement");
+      expect(await Promise.race([Promise.all([one.promise, drained]).then(() => true), until])).toBe(true);
+      expect(otherClosed).toBe(false);
+      expect((await send(gateway, "/api/info", { headers: { authorization: basic(session) } })).status).toBe(401);
+      store.removeVmFromProjects("vm1");
+      expect(await Promise.race([two.promise.then(() => true), until])).toBe(true);
+    } finally {
+      await reader.cancel();
+      gateway.disconnect("p1");
+      gateway.disconnect("p2");
+    }
+  });
+
+  test("deleting a project stops its open HTTP response within 500 ms", async () => {
+    const { store, gateway } = setup();
+    const response = await send(gateway, "/api/download", { headers: { authorization: basic(projectPassword) } });
+    const reader = response.body!.getReader();
+    expect((await reader.read()).done).toBe(false);
+    const ended = reader.read().then(
+      ({ done }) => done,
+      () => true,
+    );
+    store.deleteProject("p1");
+    expect(await Promise.race([ended, Bun.sleep(500).then(() => false)])).toBe(true);
+  });
+
+  test("an indexed root password follows rotation, duplicate ownership and deletion", () => {
+    const { store } = setup();
+    expect(store.openCodeProject(projectPassword)).toBe("p1");
+    store.setOpenCodePassword("p1", "new");
+    expect(store.openCodeProject(projectPassword)).toBeNull();
+    expect(store.openCodeProject("new")).toBe("p1");
+    store.setOpenCodePassword("p2", "new");
+    expect(store.openCodeProject("new")).toBe("p1");
+    store.deleteProject("p1");
+    expect(store.openCodeProject("new")).toBe("p2");
+    store.setOpenCodePassword("p2", null);
+    expect(store.openCodeProject("new")).toBeNull();
+  });
+
+  test("a ticket cannot outlive its project password", async () => {
     const { gateway, store } = setup();
     const headers = { authorization: basic(projectPassword) };
     const ticket = await send(gateway, "/api/experimental/machine/file/ticket", { method: "POST", headers });

@@ -265,34 +265,39 @@ return Number.isFinite(next)?"idle "+next:"idle";
 })().catch(()=>"unknown").then((s)=>process.stdout.write(s))`;
 const probe = `node -e ${quote(probeScript)} ${passwordPath}`;
 
-// One local process handles the whole wait. Startup needs only the authenticated version check used by answers().
+// The pinned CLI announces its listener on stdout. Watch the fresh log before reading it so an
+// already-started process and one that starts during the read both trigger one authenticated probe.
 const waitScript = `${probeAuth}
-const http=require("node:http");
-const started=Date.now();
-let ready=false;
-const deadline=setTimeout(()=>{console.error("OpenCode did not answer within 2 minutes.");process.exit(1)},120000);
-function poll(){
+const fs=require("node:fs"), http=require("node:http");
+const log=process.argv[2];
+function fail(text){console.error(text);process.exit(1)}
+const deadline=setTimeout(()=>fail("OpenCode did not answer within 2 minutes."),120000);
+let checking=false;
+const watcher=fs.watch(log,check);
+function check(){
+  if(checking || !fs.readFileSync(log,"utf8").includes("server listening on http://"))return;
+  checking=true;
+  watcher.close();
   const req=http.get("http://127.0.0.1:${opencodePort}/api/info",{headers:{authorization:auth}},res=>{
-    if(res.statusCode===401){console.error("OpenCode refused VM Bridge's password.");process.exit(1)}
+    if(res.statusCode===401)fail("OpenCode refused VM Bridge's password.");
     let text="";
     res.setEncoding("utf8");
     res.on("data",part=>text+=part);
     res.on("end",()=>{
       try{
         if(res.statusCode===200 && JSON.parse(text).version==="${openCodeCliVersion}"){
-          ready=true;
           clearTimeout(deadline);
           process.stdout.write("up");
+          return;
         }
       }catch{}
+      fail("OpenCode returned unexpected startup information.");
     });
-    res.on("error",()=>{});
+    res.on("error",()=>fail("OpenCode closed its startup response."));
   });
-  req.on("error",()=>{});
-  req.setTimeout(2000,()=>req.destroy());
-  req.on("close",()=>{if(!ready)setTimeout(poll,Date.now()-started<2000?10:200)});
+  req.on("error",()=>fail("OpenCode did not answer its startup check."));
 }
-poll()`;
+check()`;
 
 /**
  * Ends the server VM Bridge started, its whole process group from the pid file, and any other `serve` on its port, as
@@ -332,8 +337,9 @@ fi`,
         freshBoot ? "state=down" : `state="$(${probe})"; for _ in 1 2; do [ "$state" = unknown ] || break; sleep 1; state="$(${probe})"; done`,
         // In a subshell, as it exits once nothing listens.
         `case "$state" in up) echo up; exit 0 ;; deferred) echo deferred; exit 0 ;; unknown|status*) echo "Could not check OpenCode activity." >&2; exit 1 ;; down) ;; *) (\n${stopScript}\n) ;; esac`,
-        `setsid nohup bash -c 'echo $$ > ${pidPath}; exec bash ${startPath} "$1"' _ ${quote(cwd)} > ${dir}/server.log 2>&1 < /dev/null &`,
-        `node -e ${quote(waitScript)} ${passwordPath}`,
+        `: > ${dir}/server.log`,
+        `setsid nohup bash -c 'echo $$ > ${pidPath}; exec bash ${startPath} "$1"' _ ${quote(cwd)} >> ${dir}/server.log 2>&1 < /dev/null &`,
+        `node -e ${quote(waitScript)} ${passwordPath} ${dir}/server.log`,
       ].join("\n"),
       "Starting OpenCode",
       10 * 60_000,
