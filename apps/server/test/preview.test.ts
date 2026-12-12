@@ -447,13 +447,33 @@ describe("local servers", () => {
     hub.close();
   });
 
+  test("interrupting a stop during discovery leaves the server running", async () => {
+    const vm = fakeVm([localServer(3000)]);
+    const { hub, rpc } = setup({ vm1: vm.backend });
+    const { sent, rpcClient } = client();
+    await withTunnelScope(true, async () => {
+      const pending = rpc.handle(rpcClient, { _tag: "Request", id: 1, tag: "preview.stopLocalServer", payload: { port: 3000, pid: 3001 } });
+      await rpc.handle(rpcClient, { _tag: "Interrupt", requestId: 1 });
+      await pending;
+    });
+    expect(vm.requests.map((request) => request.tag)).toEqual(["subscribeDiscoveredLocalServers"]);
+    expect(sent).toEqual([]);
+    hub.close();
+  });
+
   test("clients use the tunnel only while VM Bridge grants its scope", async () => {
     const { store, fleet, hub } = setup({});
     hub.close();
-    store.saveSnapshot("vm1", "config", { environment: { orchestrationProtocolVersion: 2 }, providers: [], settings: { enablePreviewTunnel: true } });
+    store.saveSnapshot("vm1", "config", {
+      environment: { orchestrationProtocolVersion: 2, capabilities: { localServerStop: true } },
+      providers: [],
+      settings: { enablePreviewTunnel: true },
+    });
     const configured = new Hub(store, new Settings(store.db), fleet, traffic, unmeasured);
     expect(await withTunnelScope(false, async () => configured.config().settings)).toMatchObject({ enablePreviewTunnel: false });
     expect(await withTunnelScope(true, async () => configured.config().settings)).toMatchObject({ enablePreviewTunnel: true });
+    expect(await withTunnelScope(false, async () => configured.descriptor().capabilities)).toMatchObject({ localServerStop: false });
+    expect(await withTunnelScope(true, async () => configured.descriptor().capabilities)).toMatchObject({ localServerStop: true });
     configured.close();
   });
 });

@@ -56,7 +56,7 @@ interface Seen {
 }
 
 const pullRequestDiffPath = "/api/pull-requests/diff";
-const knownPaths = new Set(["/ws", "/oauth/token", "/.well-known/t3/environment", "/api/auth/session", "/api/orchestration/shell", "/api/projects", "/api/projects/mutate", pullRequestDiffPath, previewStreamPath, previewTunnelPath]);
+const knownPaths = new Set(["/ws", "/oauth/token", "/.well-known/t3/environment", "/api/auth/session", "/api/orchestration/shell", "/api/projects", "/api/projects/mutate", pullRequestDiffPath, previewStreamPath]);
 
 /**
  * A path as the log shows it. Ids are folded, and an upload or asset URL's token, which is what lets anyone send or
@@ -67,7 +67,7 @@ export function logPath(path: string, known = false) {
   if (bridgeAssetUrl.test(path)) return `${assetPrefix}:file`;
   const shown = path.replace(/\/threads\/[^/]+/, "/threads/:id");
   if (!known) return shown;
-  if (knownPaths.has(shown) || /^\/api\/auth\/websocket-ticket(?:\/(rpc|media))?$/.test(shown)) return shown;
+  if (shown === previewTunnelPath || knownPaths.has(shown) || /^\/api\/auth\/websocket-ticket(?:\/(rpc|media))?$/.test(shown)) return shown;
   return /^\/api\/orchestration\/threads\/:id(?:\/(bounded|history|transcript))?$/.test(shown) ? shown : "an unknown path";
 }
 
@@ -320,7 +320,7 @@ export class T3Gateway {
       return unauthenticated();
     }
     const { clientId } = redeemed;
-    if (!bridgeScopes.includes(tunnelScope)) {
+    if (!this.hub.canOperateLocalServers()) {
       seen.refusal = { reason: `no ${tunnelScope} scope`, clientId };
       return json({ code: "insufficient_scope", requiredScope: tunnelScope, requiredPermission: tunnelScope, traceId: crypto.randomUUID() }, 403);
     }

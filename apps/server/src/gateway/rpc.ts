@@ -12,7 +12,7 @@ import { SavedThreadSearch, type SavedThread } from "./search.ts";
 import { SavedThreadFind } from "./find.ts";
 import { isHeldCommand } from "./held.ts";
 import type { Terminals } from "./terminals.ts";
-import { bridgeScopes, type Hub } from "./hub.ts";
+import type { Hub } from "./hub.ts";
 import { iconAssetUrl } from "./icons.ts";
 import { KeptImages } from "./kept-images.ts";
 import { KeybindingError, removeKeybinding, upsertKeybinding, type KeybindingRule, type ResolvedKeybinding } from "./keybindings.ts";
@@ -76,7 +76,7 @@ interface PullRequestList {
  * hosts itself with `preview.reportStatus`. None wakes a sleeping VM.
  */
 const forwardable =
-  /^(orchestration\.|projects\.|vcs\.|sourceControl\.|git\.|review\.|filesystem\.|pullRequests\.|server\.(getProvider|refreshProvider)|preview\.(list|close|open|resize|adjust|reportStatus)$|threads\.moveWorkspace$|workspace\.(listFolders|scanFolders|taskFolder|addTaskFolderRepository|layoutCommands|approveLayoutCommands)$)/;
+  /^(orchestration\.|projects\.|vcs\.|sourceControl\.|git\.|review\.|filesystem\.|pullRequests\.|server\.(getProvider|refreshProvider)|preview\.(list|close|open|resize|adjust)$|threads\.moveWorkspace$|workspace\.(listFolders|scanFolders|taskFolder|addTaskFolderRepository|layoutCommands|approveLayoutCommands)$)/;
 /**
  * Reads for one pull request's page. Opening it is as deliberate as opening a thread, so these wake the project's
  * VM, which reads the host for them, instead of failing while it sleeps.
@@ -170,7 +170,6 @@ export class Rpc {
     terminals?: Terminals,
   ) {
     this.savedSearch = new SavedThreadSearch((threadId, vmId) => hub.store.projection<Projection>(threadId, vmId));
-    this.localServers = new LocalServers(hub);
     this.local = {
       "server.probe": (call) => this.reply(call, {}),
       // A void answer is `null` in Effect's JSON; `undefined` would drop the `value` key the client requires.
@@ -310,6 +309,7 @@ export class Rpc {
       ...new AgentTools(hub, traffic).handlers(),
     };
     for (const [tag, card] of Object.entries(cards)) this.local[tag] = (call) => this.answerCard(call, card);
+    this.localServers = new LocalServers(hub);
   }
 
   async handle(client: RpcClient, frame: Frame) {
@@ -1068,7 +1068,7 @@ export class Rpc {
    */
   private async stopLocalServer(call: Call) {
     const { client } = call;
-    if (!bridgeScopes.includes(tunnelScope)) {
+    if (!this.hub.canOperateLocalServers()) {
       return client.send(
         tagged(call.id, {
           _tag: "EnvironmentAuthorizationError",
@@ -1079,7 +1079,20 @@ export class Rpc {
       );
     }
     const { pid, port } = call.payload;
-    const target = typeof port === "number" && typeof pid === "number" ? await this.localServers.target(port, pid) : null;
+    // Discovery can take seconds. Never stop a process for a client that interrupted or disconnected meanwhile.
+    const id = String(call.id);
+    let interrupted = false;
+    const pending = () => {
+      interrupted = true;
+    };
+    client.cancels.set(id, pending);
+    let target;
+    try {
+      target = typeof port === "number" && typeof pid === "number" ? await this.localServers.target(port, pid) : null;
+    } finally {
+      if (client.cancels.get(id) === pending) client.cancels.delete(id);
+    }
+    if (interrupted || !client.open()) return;
     if (!target) return client.send(tagged(call.id, { _tag: "PreviewStopLocalServerError", reason: "not-found" }));
     const { vmId, backend } = target;
     const started = performance.now();
@@ -1392,7 +1405,14 @@ export class Rpc {
   private async forward(call: Call) {
     const { tag, payload, client } = call;
     const scheduled = scheduleMutations.has(tag);
-    if (!scheduled && !forwardable.test(tag) && tag !== "worktreeSetup.cancel" && tag !== "sourceControl.appAccess" && tag !== "sourceControl.lookupRepository") {
+    if (
+      !scheduled &&
+      !forwardable.test(tag) &&
+      tag !== "preview.reportStatus" &&
+      tag !== "worktreeSetup.cancel" &&
+      tag !== "sourceControl.appAccess" &&
+      tag !== "sourceControl.lookupRepository"
+    ) {
       throw new Error(`VM Bridge does not support '${tag}'.`);
     }
     if (scheduled && (payload.schedule as Wire | undefined)?.type === "webhook") {
