@@ -278,10 +278,8 @@ export class Rpc {
         call.client.cancels.set(String(call.id), stop);
       },
       "orchestration.getThreadTitles": (call) => {
-        const ids = new Set(Array.isArray(call.payload.threadIds) ? call.payload.threadIds : []);
-        const shell = hub.shell();
-        const rows = [...(shell.threads ?? []), ...(shell.archivedThreads ?? [])].filter((thread) => ids.has(thread.id));
-        this.reply(call, Object.fromEntries(rows.map((thread) => [thread.id, thread.title])));
+        const ids = call.payload.threadIds;
+        this.reply(call, hub.threadTitles(Array.isArray(ids) ? ids.filter((id): id is string => typeof id === "string") : []));
       },
       // As T3 answers it: every thread asked about that is not deleted, archived ones too.
       "orchestration.getThreadLinkMetadata": (call) => {

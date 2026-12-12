@@ -173,6 +173,8 @@ export class Hub extends EventEmitter<HubEvents> {
    * hold. Keyed weakly: a row the VM no longer lists is dropped with it.
    */
   private readonly clientRows = new Map<string, { projects: readonly ProjectRow[]; environments: string; rows: WeakMap<Row, Row> }>();
+  /** Visible rows by owner and thread ID, including archived threads and pending edits. */
+  private readonly threadIndex = new Map<string, Map<string, Row>>();
   private sequence: number;
   /** Uploads waiting for the message that sends them. */
   readonly attachments: Attachments;
@@ -515,6 +517,7 @@ export class Hub extends EventEmitter<HubEvents> {
     this.reported.delete(vmId);
     this.shells.delete(vmId);
     this.clientRows.delete(vmId);
+    this.threadIndex.delete(vmId);
     const config = this.configs.get(vmId);
     if (config && this.configs.size === 1) this.settings.set("fallbackConfig", { vmId, config });
     else this.configs.delete(vmId);
@@ -676,6 +679,10 @@ export class Hub extends EventEmitter<HubEvents> {
     const shell = { ...reported };
     for (const held of this.store.heldCommands(vmId)) applyHeldCommand(shell, held.payload, new Date(held.createdAt).toISOString());
     this.shells.set(vmId, shell);
+    // Index only the reporting VM, after held changes. A delete can also remove its side chats.
+    const rows = new Map<string, Row>();
+    for (const row of threadsOf(shell)) rows.set(row.id, row);
+    this.threadIndex.set(vmId, rows);
     return shell;
   }
 
@@ -692,6 +699,24 @@ export class Hub extends EventEmitter<HubEvents> {
     const shell = this.mergeShells();
     this.merged = { sequence: this.sequence, projects, sources, shell };
     return shell;
+  }
+
+  /** Look up only the requested rows. Ownership and VM state can change without a shell event. */
+  threadTitles(ids: readonly string[]) {
+    const byVm = new Map<string, Row[]>();
+    for (const [id, vmId] of this.store.threadVms(ids)) {
+      const row = this.threadIndex.get(vmId)?.get(id);
+      if (!row) continue;
+      const rows = byVm.get(vmId);
+      if (rows) rows.push(row);
+      else byVm.set(vmId, [row]);
+    }
+    const titles: [string, unknown][] = [];
+    for (const [vmId, rows] of byVm) {
+      if (this.store.vmState(vmId) === "gone") continue;
+      for (const row of this.outRows(rows, vmId)) titles.push([row.id, row.title]);
+    }
+    return Object.fromEntries(titles);
   }
 
   /** What `mergeShells` reads of each VM: its shell, whether it is gone, and the environments its paths translate with. */

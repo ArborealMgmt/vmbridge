@@ -63,6 +63,27 @@ function setup() {
 const row = (shell: Shell, id: string) => threadsOf(shell).find((thread) => thread.id === id);
 
 describe("the merged shell", () => {
+  test("title reads never build the shell and follow renames, moves, deletes and held commands", async () => {
+    const { hub, connect, report, titles, settings, store } = setup();
+    await connect("env-a");
+    hub.shell = () => { throw new Error("a title read rebuilt the shell"); };
+    expect(await titles(["t1", "t3", "missing"])).toEqual({ t1: "Fix login", t3: "On vm2" });
+    report({ kind: "thread.updated", thread: { id: "t1", title: "Renamed" }, location: "active", sequence: 2 });
+    expect(await titles(["t1"])).toEqual({ t1: "Renamed" });
+    report({ kind: "thread.updated", thread: { id: "new", title: "t3-thread://v2/env-a/t1" }, location: "archive", sequence: 3 });
+    expect(await titles(["new"])).toEqual({ new: `t3-thread://v2/${settings.get("bridgeId")}/t1` });
+    report({ kind: "thread.removed", threadId: "new", location: "archive", sequence: 4 });
+    expect(await titles(["new"])).toEqual({});
+    store.updateVm("vm2", { state: "sleeping" });
+    hub.holdCommand({ type: "thread.metadata.update", threadId: "t3", commandId: "rename", title: "Pending" });
+    expect(await titles(["t3"])).toEqual({ t3: "Pending" });
+    hub.holdCommand({ type: "thread.delete", threadId: "t3", commandId: "remove" });
+    expect(await titles(["t3"])).toEqual({});
+    report({ kind: "snapshot", snapshot: { snapshotSequence: 5, threads: [] } });
+    expect(await titles(["t1", "t2"])).toEqual({});
+    hub.close();
+  });
+
   test("a repeated read reuses it, and a VM's report, a moved checkout, a VM's environment and a removed VM each show at once", async () => {
     const { store, settings, hub, connect, report, titles } = setup();
     await connect("env-a");
