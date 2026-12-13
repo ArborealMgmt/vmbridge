@@ -2,7 +2,7 @@
 
 This reference covers the methods and routes an unmodified T3 Code client can use through VM Bridge.
 
-Checked against T3 Code `v0.1.17-nightly.20261212.6120`, commit `5637ac704f4a`. Its orchestration protocol is version 2, the one VM Bridge's `/ws` accepts. The scores describe [VM Bridge 1.1.33](https://github.com/vkpdeveloper/vmbridge/tree/17093a8) with the following six changes applied together. These results describe the tested combination, ahead of a release.
+Checked against T3 Code `v0.1.17-nightly.20261213.6158`, commit `96c6ba208955`. Its orchestration protocol is version 2, the one VM Bridge's `/ws` accepts. The scores describe [VM Bridge 1.1.33](https://github.com/vkpdeveloper/vmbridge/tree/17093a8) with the following six changes applied together. These results describe the tested combination, ahead of a release.
 
 - [#190](https://github.com/vkpdeveloper/vmbridge/pull/190) searches saved conversations.
 - [#192](https://github.com/vkpdeveloper/vmbridge/pull/192) provides terminals and the permission required by preview tunnels.
@@ -11,17 +11,17 @@ Checked against T3 Code `v0.1.17-nightly.20261212.6120`, commit `5637ac704f4a`. 
 - [#195](https://github.com/vkpdeveloper/vmbridge/pull/195) supports no-project threads, scratch projects and workspace management.
 - [#196](https://github.com/vkpdeveloper/vmbridge/pull/196) discovers local servers and relays preview tunnels.
 
-On the released 1.1.33 baseline, 51 of 274 RPC methods were compatible, 65 partial and 158 unsupported. Of 100 HTTP and media routes, 13 were compatible, 3 partial and 84 unsupported.
+On the released 1.1.33 baseline against nightly 6120, 51 of 274 RPC methods were compatible, 65 partial and 158 unsupported. Of 100 HTTP and media routes, 13 were compatible, 3 partial and 84 unsupported.
 
 ## Totals
 
 <!-- t3-compat:totals:start -->
 | Surface | Compatible | Partial | Unsupported | Total |
 | --- | --- | --- | --- | --- |
-| RPC methods | 79 | 66 | 129 | 274 |
+| RPC methods | 79 | 66 | 130 | 275 |
 | HTTP and media routes | 13 | 5 | 82 | 100 |
 
-- RPC methods: 79 of 274 compatible (29%), 145 of 274 at least partly (53%).
+- RPC methods: 79 of 275 compatible (29%), 145 of 275 at least partly (53%).
 - HTTP and media routes: 13 of 100 compatible (13%), 18 of 100 at least partly (18%).
 <!-- t3-compat:totals:end -->
 
@@ -31,7 +31,7 @@ These ratings describe how the gateway handles a request. The client may hide a 
 
 ## Verification
 
-The combined checkout passed typecheck, the full local test suite with one provider test skipped, and the local Cloudflare Workers checks. Two isolated upstream nightly servers verified merged thread metadata, ordinary stop, opening and closing a terminal, tool discovery, image persistence and scratch ownership through the gateway. A media ticket opened a tunnel to a discovered local service through the nightly server. These tests used a local fleet fixture. They did not exercise paid cloud instances or every method listed here.
+The inventory was checked against nightly 6158. The following runtime tests used earlier nightlies. The combined checkout passed typecheck, the full local test suite with one provider test skipped, and the local Cloudflare Workers checks. Two isolated upstream nightly servers verified merged thread metadata, ordinary stop, opening and closing a terminal, tool discovery, image persistence and scratch ownership through the gateway. A media ticket opened a tunnel to a discovered local service through the nightly server. These tests used a local fleet fixture. They did not exercise paid cloud instances or every method listed here.
 
 ## Reading the tables
 
@@ -347,6 +347,7 @@ The gateway refuses the methods below, including linked environments, device man
 | `device.action` | Unsupported | Refused. |
 | `guestShare.create` | Unsupported | Refused. |
 | `issues.list` | Unsupported | Refused. |
+| `issues.summaries` | Unsupported | Refused. |
 | `issues.detail` | Unsupported | Refused. |
 | `issues.comments` | Unsupported | Refused. |
 | `issues.templates` | Unsupported | Refused. |
