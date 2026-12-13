@@ -37,5 +37,8 @@
         "description": "Encrypts your keys and sign-ins. Run `openssl rand -base64 32`, or use a passphrase of at least 32 characters. Keep a copy: without it the saved data can't be read."
       }
     }
+  },
+  "patchedDependencies": {
+    "@opencoredev/sandbox-sdk@1.2.0": "patches/@opencoredev%2Fsandbox-sdk@1.2.0.patch"
   }
 }

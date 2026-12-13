@@ -105,6 +105,7 @@ describe("Instabox base snapshots", () => {
     // Build: a throwaway VM at the default size, which is the only size the free plan allows.
     const builder = await driver.create(input("base-1"));
     expect(creates().at(-1)).toMatchObject({ vcpus: 4, memMiB: 8192, autoSuspendAfterSeconds: 1800 });
+    expect(creates().at(-1)).not.toContainKey("vault");
     const first = await driver.snapshot!(builder);
     expect(fake.snapshots.get(first)).toBe("ready");
     await driver.destroy(builder.id);
@@ -138,5 +139,25 @@ describe("Instabox base snapshots", () => {
     const woken = await driver.wake({ ...input("vm-1"), sandboxId: vm.id, checkpoint: null });
     expect(woken.id).toBe(vm.id);
     expect(fake.machines.get(vm.id)?.state).toBe("running");
+  });
+
+  test("opts out of Vault on create and resume when the service disables delivery", async () => {
+    const previous = process.env.VMBRIDGE_INSTABOX_VAULT;
+    process.env.VMBRIDGE_INSTABOX_VAULT = "off";
+    try {
+      const driver = providers.instabox.open({ values: { apiKey: "test-key" } });
+      const input: CreateVm = { key: "without-vault", size: "medium", labels: {}, ports: [3773] };
+      const vm = await driver.create(input);
+      const create = fake.requests.findLast(({ method, path }) => method === "POST" && path === "/v1/machines");
+      expect(create?.body).toMatchObject({ vault: false, secrets: [], directSecrets: [] });
+
+      await driver.sleep(vm);
+      await driver.wake({ ...input, sandboxId: vm.id, checkpoint: null });
+      expect(fake.requests.findLast(({ path }) => path === `/v1/machines/${vm.id}/resume`)?.body)
+        .toEqual({ vault: false });
+    } finally {
+      if (previous === undefined) delete process.env.VMBRIDGE_INSTABOX_VAULT;
+      else process.env.VMBRIDGE_INSTABOX_VAULT = previous;
+    }
   });
 });

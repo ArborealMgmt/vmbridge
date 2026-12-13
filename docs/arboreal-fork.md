@@ -12,6 +12,10 @@ change needs a service restart and a new base snapshot build. Existing VMs
 continue to use their current disk and can be updated with the separate runtime
 provisioner.
 
+Instabox uses its default Vault delivery unless the bridge service sets
+`VMBRIDGE_INSTABOX_VAULT=off`. That setting opts out when creating and resuming
+machines. The pinned SDK patch supplies the option until the SDK exposes it.
+
 ## Keeping up with upstream
 
 Track `vkpdeveloper/vmbridge` in a separate Git remote. Review upstream tags,

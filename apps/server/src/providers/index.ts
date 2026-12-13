@@ -164,7 +164,11 @@ const instaboxProvider: ProviderDefinition = {
       id: "instabox",
       // Tool-rich base snapshots can remain pending well past the SDK's five-minute default.
       // Leave room within the base builder's 30-minute deadline for setup and cleanup.
-      provider: instabox({ apiKey: required(config, "apiKey", "Instabox API key"), operationTimeoutMs: minutes(20) }),
+      provider: instabox({
+        apiKey: required(config, "apiKey", "Instabox API key"),
+        operationTimeoutMs: minutes(20),
+        ...(process.env.VMBRIDGE_INSTABOX_VAULT === "off" ? { vault: false } : {}),
+      }),
       sleep: "pause",
       // Instabox allows 5 to 30 minutes. Use the longest as a safety net behind VM Bridge's own sleep.
       create: { idleTimeoutMs: minutes(30) },
