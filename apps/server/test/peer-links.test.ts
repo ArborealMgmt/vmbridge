@@ -363,3 +363,12 @@ test("the bridge picker lists all live machines without credentials and never su
   t.clients.setManageLinks(t.client.clientId, false);
   expect((await request())?.status).toBe(403);
 });
+
+test("shutdown closes the private listener without losing the route for the next start", async () => {
+  const t = setup();
+  const routes = new PrivatePeers(t.hub, async () => undefined);
+  await routes.prepare("source", target, target, "code", access);
+  t.hub.close();
+  expect(t.counts().closed).toBe(1);
+  expect(t.settings.get("peerRoutes")).toHaveLength(1);
+});
