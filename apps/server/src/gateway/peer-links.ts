@@ -220,7 +220,7 @@ export class PeerLinks {
     const { client, tag } = call;
     const list = tag === "peerLinks.list" || tag === "peerLinks.names";
     const allowed = () => tag === "peerLinks.names" || read.has(tag) || this.hub.managesLinks(client.clientId);
-    if (!allowed()) return fail(call, { _tag: "EnvironmentAuthorizationError", message: "This device cannot manage environment links.", requiredScope: "access:write" });
+    if (!allowed()) return fail(call, { _tag: "EnvironmentAuthorizationError", message: "This device cannot manage environment links.", requiredScope: list ? "access:read" : "access:write" });
     const controller = new AbortController();
     const { signal } = controller;
     const key = String(call.id);

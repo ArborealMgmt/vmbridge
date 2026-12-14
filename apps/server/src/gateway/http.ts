@@ -438,7 +438,9 @@ export class T3Gateway {
   }
 
   private scopes(clientId: string) {
-    return this.hub.managesLinks(clientId) ? [...bridgeScopes, "access:write"] : bridgeScopes;
+    return this.hub.managesLinks(clientId)
+      ? [...bridgeScopes, "access:write"]
+      : bridgeScopes.filter((scope) => scope !== "access:read");
   }
 
   private async exchange(request: Request, seen: Seen) {

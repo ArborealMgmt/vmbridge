@@ -139,6 +139,7 @@ test("the pairing choice is reflected in both token exchange and session permiss
     const response = await t.gateway.fetch(session, () => null, () => null);
     const { permissions } = await response!.json() as { permissions: string[] };
     expect(permissions).toEqual(result.scope.split(" "));
+    expect(permissions.includes("access:read")).toBe(enabled ?? true);
     const id = t.clients.authenticate(result.access_token)!.id;
     expect(t.hub.managesLinks(id)).toBe(enabled ?? true);
     t.clients.revoke(id);

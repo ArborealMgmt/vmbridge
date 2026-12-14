@@ -19,7 +19,7 @@ async function pick(inventory: Inventory) {
   if (!process.stdin.isTTY) throw new Error("Pass the provider before the thread ID in a non-interactive terminal.");
   const prompt = createInterface({ input: process.stdin, output: process.stderr });
   try {
-    choices.forEach(({ label }, i) => console.error(`${i + 1}. ${label}`));
+    choices.forEach(({ label }, i) => process.stderr.write(`${i + 1}. ${label}\n`));
     const answer = await prompt.question("Choose a destination by number, or press Enter to cancel. ");
     if (!answer.trim()) return;
     const choice = choices[Number(answer) - 1];
