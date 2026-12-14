@@ -72,6 +72,10 @@ VM Bridge starts with `--enable-aws-provider` (on `run` or `service install`) or
 - [docs/PROVIDERS.md](docs/PROVIDERS.md): sizes and notes for each provider
 - [docs/cloudflare.md](docs/cloudflare.md): running on Cloudflare Workers
 
+## Sponsors and supporters
+
+[![Greptile: The War on Bugs](https://www.greptile.com/badge.svg)](https://www.greptile.com/?utm_source=oss_badge&utm_medium=readme&utm_campaign=greptile_for_open_source)
+
 ## License
 
 [MIT](LICENSE)
