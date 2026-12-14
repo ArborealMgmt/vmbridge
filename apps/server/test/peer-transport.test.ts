@@ -50,10 +50,15 @@ function preview() {
       if (!server.upgrade(request, { data: tcp })) tcp.destroy();
     },
     websocket: {
+      backpressureLimit: 1024 * 1024,
       open(socket) {
-        socket.data.on("data", (bytes) => socket.send(bytes));
+        // Match T3's tunnel pump. Continuing past backpressure drops frames on large bundles.
+        socket.data.on("data", (bytes) => {
+          if (socket.send(bytes) === -1) socket.data.pause();
+        });
         socket.data.on("close", () => socket.close());
       },
+      drain(socket) { socket.data.resume(); },
       message(socket, bytes) { socket.data.write(bytes); },
       close(socket) { socket.data.destroy(); },
     },
