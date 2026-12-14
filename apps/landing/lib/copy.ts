@@ -287,6 +287,8 @@ export const copy = {
     line: "VM Bridge runs T3 Code and OpenCode agents on cloud VMs.",
     /** 20. Before " · v{site.version}". */
     license: "MIT license",
+    /** 20. Label above the sponsor badges. */
+    supporters: "Supported by",
     /** The two link-column labels. */
     site: "Site",
     project: "Project",
