@@ -205,6 +205,9 @@ export class T3Gateway {
     response.headers.set("vary", "Origin");
     // Assets keep the caching T3 gives them: their URLs are signed anew for each new copy.
     if (!response.headers.has("cache-control")) response.headers.set("cache-control", "no-store");
+    // T3 desktop probes a random loopback port. A negative answer is expected on a remote
+    // machine and must not flag the authenticated device as failing on the dashboard.
+    if (path === previewTunnelPath && response.headers.has("x-t3-tunnel-port-refused")) return response;
     if (!seen.clientId) {
       // Anyone can send these, so failures are only counted, by path and reason. Pairing logs itself; discovery and
       // preflights are not worth a line. A session check with a bad token answers 200 but is still a refusal.
@@ -456,7 +459,6 @@ export class T3Gateway {
     }
     const target = await this.rpc.localServers.target(port);
     if (!target) {
-      seen.refusal = { reason: `port ${port} is not a server an awake VM lists`, clientId };
       return new Response(`Nothing accepted a connection on loopback port ${port}.`, { status: 404, headers: { "x-t3-tunnel-port-refused": "1" } });
     }
     const vm = await target.backend.media(previewTunnelPath, new URLSearchParams({ port: String(target.vmPort) }));

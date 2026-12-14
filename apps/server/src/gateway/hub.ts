@@ -558,6 +558,7 @@ export class Hub extends EventEmitter<HubEvents> {
     // No VM holds this thread any more (removed, or lost by the provider), so there is nothing left to change.
     if (!vm || vm.state === "gone") return this.sequence;
     const commandId = str(payload.commandId) ?? crypto.randomUUID();
+    if (payload.type === "message.dispatch") this.attachments.checkQueuedUploads(payload, vm.id);
     this.store.holdCommand(commandId, vm.id, this.into({ ...payload }, vm.id), Date.now());
     this.overlay(vm.id);
     this.bump();

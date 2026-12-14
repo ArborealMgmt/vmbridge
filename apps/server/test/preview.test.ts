@@ -1,5 +1,5 @@
 import { EventEmitter } from "node:events";
-import { describe, expect, test } from "bun:test";
+import { describe, expect, spyOn, test } from "bun:test";
 import type { ServerWebSocket } from "bun";
 import { Clients } from "../src/auth/clients.ts";
 import { openSocket } from "../src/bun/socket.ts";
@@ -712,6 +712,7 @@ describe("loopback tunnel", () => {
     const vm = fakeT3Server([3000, 4000]);
     using _vm = vm.server;
     const { ticket, gateway, hub, backends, stop } = bridge({ vm1: tunnelVm("vm1", vm.server.url.origin, [localServer(3000)]) });
+    using refused = spyOn(hub.traffic, "refused");
     const ask = async (query: string, headers: Record<string, string> = { upgrade: "websocket" }) =>
       (await gateway.fetch(new Request(`http://bridge/api/preview/tunnel?${query}`, { headers }), () => null, () => null))!;
     try {
@@ -724,6 +725,8 @@ describe("loopback tunnel", () => {
         expect((await ask(`port=3000&wsTicket=${await ticket("rpc")}`)).status).toBe(401);
         expect((await ask(`port=3000&wsTicket=${media}`, {})).status).toBe(400);
         expect((await ask(`port=0&wsTicket=${media}`)).status).toBe(400);
+        expect(refused).toHaveBeenCalled();
+        refused.mockClear();
         // 4000 listens on the VM, but the VM does not list it.
         const unlisted = await ask(`port=4000&wsTicket=${media}`);
         expect([unlisted.status, unlisted.headers.get("x-t3-tunnel-port-refused")]).toEqual([404, "1"]);
@@ -732,6 +735,7 @@ describe("loopback tunnel", () => {
         hub.fleet.emit("offline", "vm1");
         const asleep = await ask(`port=3000&wsTicket=${media}`);
         expect([asleep.status, asleep.headers.get("x-t3-tunnel-port-refused")]).toEqual([404, "1"]);
+        expect(refused).not.toHaveBeenCalled();
       });
       expect(vm.tunnels).toEqual([]);
     } finally {

@@ -77,6 +77,7 @@ function setup(backends: Record<string, Backend | undefined>, capabilities?: Wir
     },
     lease: () => () => {},
     machineAway: () => false,
+    refusal: () => null,
   }) as unknown as Fleet;
   const recorded: Wire[] = [];
   const traffic = { record: (entry: Wire) => recorded.push(entry), refused: () => {} } as unknown as Traffic;
@@ -108,6 +109,48 @@ const value = (exit: Wire) => (exit as { value: Wire }).value;
 const failure = (exit: Wire) => JSON.stringify(exit.cause);
 
 describe("attachments through VM Bridge", () => {
+  test("draft cleanup after a queued send preserves the screenshot until the VM receives it", async () => {
+    const backends: Record<string, Backend | undefined> = {};
+    const { store, hub, call, fetch, woken, close } = setup(backends);
+    store.updateVm("vm1", { state: "sleeping" });
+    const file = bytes(42168);
+    const image = { type: "image", name: "image.png", mimeType: "image/png", sizeBytes: file.byteLength };
+    const { attachmentId, relativeUrl } = value(await call("attachments.createUploadUrl", image));
+    expect((await fetch(String(relativeUrl), { method: "POST", body: file })).status).toBe(204);
+    const payload = {
+      type: "message.dispatch", commandId: "cmd", threadId: threadUuid, messageId: "msg",
+      text: "Check the screenshot", attachments: [{ ...image, id: attachmentId }],
+    };
+    expect((await call("orchestration.dispatchCommand", payload))._tag).toBe("Success");
+    expect(woken).toEqual(["vm1"]);
+    // T3 releases the draft immediately after the acknowledgement, before the wake completes.
+    expect((await call("attachments.delete", { attachmentId }))._tag).toBe("Success");
+    const vm = fakeVm();
+    backends.vm1 = vm.backend;
+    hub.fleet.emit("awake", "vm1");
+    await hub.afterHeld("vm1", {});
+    expect(vm.uploads).toHaveLength(1);
+    expect(vm.uploads[0]!.bytes).toEqual(file);
+    const sends = vm.requests.filter(({ tag }) => tag === "orchestration.dispatchCommand");
+    expect(sends.map(({ payload }) => payload.attachments)).toEqual([[{ ...image, id: "pending-00000000-0000-4000-8000-000000000001" }]]);
+    expect(store.heldCommands("vm1")).toHaveLength(0);
+    expect(store.db.one("SELECT 1 FROM attachment_chunks")).toBeUndefined();
+    close();
+  });
+
+  test("a missing pending upload fails before the bridge acknowledges a sleeping send", async () => {
+    const { store, call, woken, close } = setup({});
+    store.updateVm("vm1", { state: "sleeping" });
+    const exit = await call("orchestration.dispatchCommand", {
+      type: "message.dispatch", commandId: "cmd", threadId: threadUuid, messageId: "msg",
+      text: "Check the screenshot", attachments: [{ type: "image", id: "pending-00000000-0000-4000-8000-000000000000" }],
+    });
+    expect(failure(exit)).toContain("Attach it again");
+    expect(store.heldCommands("vm1")).toHaveLength(0);
+    expect(woken).toEqual([]);
+    close();
+  });
+
   test("an upload is held until a message sends it, then handed to the thread's VM under the VM's ID", async () => {
     const vm1 = fakeVm();
     const { call, fetch, close, recorded } = setup({ vm1: vm1.backend });

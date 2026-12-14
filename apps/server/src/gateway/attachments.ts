@@ -22,6 +22,14 @@ const chunkBytes = 1024 * 1024;
 /** T3's pending attachment IDs (`createPendingAttachmentId`), which VM Bridge mints in the same form. */
 const pendingId = /^pending-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}(?:-[a-z0-9]{1,10})?$/;
 
+function* pendingUploads(command: Wire) {
+  if (command.type !== "message.dispatch" || !Array.isArray(command.attachments)) return;
+  for (const attachment of command.attachments) {
+    const id = str(attachment?.id);
+    if (id && pendingId.test(id)) yield id;
+  }
+}
+
 /** T3's `attachmentFileExtension`, as an ID suffix. */
 function idSuffix(name: string) {
   const extension = /\.([a-z0-9]{1,10})$/.exec(name.toLowerCase())?.[1];
@@ -164,8 +172,26 @@ export class Attachments {
     });
   }
 
-  /** `attachments.delete`. */
+  /** A queued send is acknowledged before T3 can check the upload on the VM. */
+  checkQueuedUploads(command: Wire, vmId: string) {
+    for (const id of pendingUploads(command)) {
+      const upload = this.db.one(
+        `SELECT 1 FROM attachment_uploads WHERE id = ? AND expires_at > ? AND coalesce(client_id, '') NOT LIKE 'peer:%'
+         AND (state = 'ready' OR (state = 'sent' AND vm_id = ?))`, id, Date.now(), vmId,
+      );
+      if (!upload) throw new Error("An attachment is missing or expired. Attach it again before sending.");
+    }
+  }
+
+  /** T3 releases the draft as soon as we acknowledge a send. A queued message still needs the
+   * upload until handOver trades its bytes for the VM's ID, including across bridge restarts. */
   remove(attachmentId: string) {
+    if (pendingId.test(attachmentId)) {
+      const commands = this.db.all<{ payload: string }>("SELECT payload FROM held_commands WHERE instr(payload, ?) > 0", attachmentId);
+      for (const { payload } of commands) {
+        for (const id of pendingUploads(JSON.parse(payload))) if (id === attachmentId) return;
+      }
+    }
     this.db.run("DELETE FROM attachment_uploads WHERE id = ?", attachmentId);
   }
 
