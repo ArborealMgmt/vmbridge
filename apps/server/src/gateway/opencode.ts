@@ -161,7 +161,7 @@ const readHeaders = new Set(["accept", "accept-language", "accept-encoding", "au
 const droppedResponseHeaders = ["set-cookie", "content-encoding", "content-length", "transfer-encoding", "connection", "keep-alive"];
 
 /** The password a stock OpenCode client sends: in Basic auth, or in `auth_token` (base64 of user:password) where it cannot set headers. */
-export function givenPassword(request: Request, url: URL): string | null {
+export function givenPassword(request: Request, url: URL, scoped = false): string | null {
   const encoded = request.headers.get("authorization")?.match(/^Basic\s+(\S+)$/i)?.[1] ?? url.searchParams.get("auth_token");
   if (!encoded) return null;
   let decoded: string;
@@ -171,7 +171,9 @@ export function givenPassword(request: Request, url: URL): string | null {
     return null;
   }
   const colon = decoded.indexOf(":");
-  return decoded.slice(0, colon) === "opencode" ? decoded.slice(colon + 1) : null;
+  // Only the shared root needs a username to distinguish OpenCode from other services.
+  if (colon < 0 || (!scoped && decoded.slice(0, colon) !== "opencode")) return null;
+  return decoded.slice(colon + 1);
 }
 
 const atRoot = (path: string) => path === "/openapi.json" || path.startsWith("/api/");
@@ -193,7 +195,8 @@ interface OpenCodeRequest {
 
 export function matchOpenCodeRequest(request: Request, domain?: string, url = new URL(request.url)): OpenCodeRequest | null {
   const path = url.pathname;
-  if (dedicatedHost(url, domain) || path.startsWith(openCodePrefix) || connectPath.test(path)) return { url, explicit: givenPassword(request, url) };
+  const scoped = dedicatedHost(url, domain) || path.startsWith(openCodePrefix);
+  if (scoped || connectPath.test(path)) return { url, explicit: givenPassword(request, url, scoped) };
   if (/^Bearer\s/i.test(request.headers.get("authorization") ?? "")) return null;
   if (atRoot(path)) {
     const explicit = givenPassword(request, url);
@@ -735,7 +738,7 @@ export class OpenCodeGateway {
     const devPort = devPortPath.exec(target.path);
     const origin = request.headers.get("origin");
     const cookie = request.headers.has("cookie") ? sessionCookie(request, url) : undefined;
-    const explicit = matched ? matched.explicit : givenPassword(request, url);
+    const explicit = matched ? matched.explicit : givenPassword(request, url, target.projectId !== null);
     const sameOrigin = (!origin || origin === url.origin) && !["cross-site", "same-site"].includes(request.headers.get("sec-fetch-site") ?? "");
     if (!devPort && !allowedOrigin(request, url) && !(origin === "null" && /^\/api\/experimental\/artifacts\/[^/]+\/view\//.test(pathname))) {
       return problem(403, "Origin not allowed");
@@ -788,7 +791,7 @@ export class OpenCodeGateway {
     ) {
       const vmId = primaryVm(project)?.vmId;
       const running = vmId && (await this.fleet.runningOpenCode(vmId));
-      if (vmId && running) return this.forward(request, project.id, running, target.path, seen, { authenticateVm: false });
+      if (vmId && running) return this.forward(request, project.id, running, target.path, seen, { authenticateVm: false, activity: false });
     }
     // Upstream tickets and handshakes are checked by OpenCode. Only local MCP tickets use a bridge-authenticated socket.
     if (!project || (!signedIn && !ticketedRequest && !handshake)) {
@@ -982,28 +985,43 @@ export class OpenCodeGateway {
     }
     const response = await this.forward(request, project.id, server, path, seen, { authenticateVm: !ticketedRequest, address });
     if (identity && response.ok && request.method === "POST" && issuesTicket.test(pathname)) {
-      return this.rememberTicket(response, project.id, target.worktree, vmId, grant, identity.expires);
+      return this.rememberTicket(request, response, project.id, target.worktree, vmId, grant, identity.expires);
     }
     return response;
   }
 
-  private async rememberTicket(response: Response, projectId: string, worktree: Worktree | null, vmId: string, grant: symbol, sessionExpires: number) {
+  private async rememberTicket(
+    request: Request,
+    response: Response,
+    projectId: string,
+    worktree: Worktree | null,
+    vmId: string,
+    grant: symbol,
+    sessionExpires: number,
+  ) {
     // Only the small ticket reply needs inspection. Read it once instead of teeing the response stream.
     if (!response.body) return response;
     const bytes = await response.arrayBuffer();
     const reply = new Response(bytes, response);
-    let data: { ticket?: string; expires_in?: number; url?: string; expires?: number } | undefined;
+    let payload: { data?: { ticket?: string; expires_in?: number; url?: string; expires?: number } } | null;
     try {
-      data = JSON.parse(new TextDecoder().decode(bytes))?.data;
+      payload = JSON.parse(new TextDecoder().decode(bytes));
     } catch {
       return reply;
     }
-    const key = data?.ticket ?? (data?.url && URL.parse(data.url, "http://vm")?.searchParams.get("ticket"));
+    const data = payload?.data;
+    if (!data) return reply;
+    const key = data.ticket ?? (data.url && URL.parse(data.url, "http://vm")?.searchParams.get("ticket"));
     const now = Date.now();
-    const expires = Math.min(sessionExpires, data?.expires ?? now + (data?.expires_in ?? 0) * 1000);
-    if (!key || !(expires > now) || grant !== this.store.openCodeGrant(projectId)) return reply;
+    const upstreamExpiry = data.expires ?? now + (data.expires_in ?? 0) * 1000;
+    const expires = Math.min(sessionExpires, upstreamExpiry);
+    if (!key || !(upstreamExpiry > now)) return reply;
+    if (expires <= now || grant !== this.store.openCodeGrant(projectId)) return unauthorized(request);
     this.saveTicket(key, { projectId, worktree, vmId, expires, sessionExpires, grant });
-    return reply;
+    if (expires === upstreamExpiry) return reply;
+    if (data.expires !== undefined) data.expires = expires;
+    if (data.expires_in !== undefined) data.expires_in = Math.floor((expires - now) / 1000);
+    return Response.json(payload, response);
   }
 
   private saveTicket(key: string, ticket: Ticket) {
@@ -1391,11 +1409,12 @@ export class OpenCodeGateway {
     seen: Seen,
     {
       authenticateVm = true,
+      activity = true,
       address,
       get,
       probe,
       signal: client = request.signal,
-    }: { authenticateVm?: boolean; address?: string; get?: PreparedRead["get"]; probe?: Probe; signal?: AbortSignal } = {},
+    }: { authenticateVm?: boolean; activity?: boolean; address?: string; get?: PreparedRead["get"]; probe?: Probe; signal?: AbortSignal } = {},
   ) {
     const { vmId } = server;
     const projectEnd = this.connectionsFor(projectId).end;
@@ -1406,8 +1425,8 @@ export class OpenCodeGateway {
       seen.failure = "The client stopped waiting";
       return problem(499, "The client stopped waiting.");
     }
-    // Held awake until OpenCode answers. An event stream after that counts only as its requests do.
-    this.touch(vmId);
+    // Public shell requests hold a lease only until OpenCode answers.
+    if (activity) this.touch(vmId);
     const release = this.fleet.lease(vmId, { touch: false });
     let upstream: Response;
     try {

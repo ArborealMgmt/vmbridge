@@ -31,6 +31,9 @@ const vm = Bun.serve({
     if (url.pathname === "/api/info" && url.searchParams.has("probe")) {
       return Response.json({ version: openCodeCliVersion, pid: 123, urls: [url.origin] });
     }
+    if (url.pathname === "/api/pty/1/connect-token") {
+      return Response.json({ data: { ticket: "pty-ticket", expires_in: 60 }, extra: "kept" }, { status: 201 });
+    }
     if (url.pathname === "/api/experimental/machine/file/ticket") {
       return Response.json({ data: { url: "/api/experimental/machine/file/read?ticket=file-ticket", expires: Date.now() + 60_000 } });
     }
@@ -894,8 +897,10 @@ describe("OpenCode gateway", () => {
     // Asleep: the client's stream stays open, and the next prompt joins it to OpenCode again before it is sent.
     asked = [];
     text = "";
+    const replacement = new OpenCodeServer("vm1", preview(vm.port!), vmPassword, openSocket);
+    fleet.readyOpenCode = () => replacement;
     fleet.emit("offline", "vm1");
-    expect(await readFor(50)).toBe(false);
+    // The new server is ready immediately, before the old fetch can finish cancelling.
     expect((await prompt()).status).toBe(200);
     expect(asked.map((entry) => entry.path.split("?")[0])).toEqual(["/api/event", "/api/session/ses_1/prompt"]);
     expect(await readFor(50)).toBe(false);
@@ -1016,6 +1021,31 @@ describe("OpenCode gateway", () => {
     expect((await send(gateway, "/api/info", { headers: { cookie } })).status).toBe(401);
   });
 
+  test("custom Basic usernames still work on project URLs without claiming shared root requests", async () => {
+    const { gateway } = setup();
+    const headers = { authorization: "Basic " + btoa("custom:" + projectPassword) };
+    expect(matchOpenCodeRequest(new Request("http://bridge.test/api/info", { headers }))).toBeNull();
+    const request = new Request("http://bridge.test/opencode/p1/api/info", { headers });
+    const match = matchOpenCodeRequest(request);
+    expect(match).not.toBeNull();
+    expect((await gateway.fetch(request, noUpgrade, match!))?.status).toBe(200);
+    expect((await send(gateway, "/opencode/p2/api/info", { headers })).status).toBe(401);
+  });
+
+  test("public shell requests keep the short lease without resetting the idle clock", async () => {
+    const domain = "oc.example.com";
+    const { gateway, fleet, calls } = setup({ domain });
+    await fleet.opencode("vm1");
+    const lease = spyOn(fleet, "lease");
+    const origin = "https://" + projectHost("p1", domain);
+    expect((await gateway.fetch(new Request(origin + "/"), noUpgrade))?.status).toBe(200);
+    expect(lease).toHaveBeenCalledWith("vm1", { touch: false });
+    expect(calls.touched).toBe(0);
+    expect(asked[0]!.headers.has("authorization")).toBe(false);
+    await send(gateway, "/api/info", { headers: { authorization: basic(projectPassword) } });
+    expect(calls.touched).toBe(1);
+  });
+
   test("a dedicated origin only accepts its own project and public origin checks happen before forwarding", async () => {
     const domain = "oc.example.com";
     const { gateway } = setup({ domain });
@@ -1057,6 +1087,27 @@ describe("OpenCode gateway", () => {
     await send(gateway, "/api/info", { headers });
     expect(await frame()).toMatchObject({ type: "experimental.space.resync", data: { space: "app" } });
     await reader.cancel();
+  });
+
+  test("upstream ticket replies cap both expiry formats at the issuing session deadline", async () => {
+    const { gateway } = setup();
+    const now = Date.now();
+    const clock = spyOn(Date, "now").mockReturnValue(now - sessionSeconds * 1000 + 10_000);
+    try {
+      const session = issueSession(projectPassword, "p1", null);
+      clock.mockReturnValue(now);
+      const issue = (path: string, password = session) => send(gateway, path, { method: "POST", headers: { authorization: basic(password) } });
+      const file = "/api/experimental/machine/file/ticket";
+      expect(await (await issue(file)).json()).toMatchObject({ data: { expires: now + 10_000 } });
+      const pty = await issue("/api/pty/1/connect-token");
+      expect(pty.status).toBe(201);
+      expect(await pty.json()).toEqual({ data: { ticket: "pty-ticket", expires_in: 10 }, extra: "kept" });
+      clock.mockReturnValue(now + 10_000);
+      expect((await send(gateway, "/api/experimental/machine/file/read?ticket=file-ticket")).status).toBe(401);
+      expect(await (await issue(file, projectPassword)).json()).toMatchObject({ data: { expires: now + 70_000 } });
+    } finally {
+      clock.mockRestore();
+    }
   });
 
   test("a machine file ticket routes repeated root range reads without substituting the VM password", async () => {

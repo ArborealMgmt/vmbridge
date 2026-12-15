@@ -1252,12 +1252,14 @@ export class Fleet extends EventEmitter<FleetEvents> {
    * matters. A VM that could not be asked counts as busy, as T3 counts when it cannot be asked.
    */
   async openCodeBusy(vmId: string) {
-    const box = this.box(vmId);
-    return box
-      ? openCodeBusy(box, (at) => {
-          if (this.store.snapshot<number>(vmId, "opencode_due") !== at) this.store.saveSnapshot(vmId, "opencode_due", at);
-        }).catch(() => true)
-      : false;
+    const backend = this.backend(vmId);
+    const box = backend && this.boxes.get(vmId);
+    if (!box) return false;
+    return openCodeBusy(box, (at) => {
+      // Sleep detaches the backend before sampling timers. Ignore outstanding probes from the previous connection.
+      if (this.backend(vmId) !== backend) return;
+      if (this.store.snapshot<number>(vmId, "opencode_due") !== at) this.store.saveSnapshot(vmId, "opencode_due", at);
+    }).catch(() => true);
   }
 
   /** Extends provider-side auto-stop timers while agents work. */

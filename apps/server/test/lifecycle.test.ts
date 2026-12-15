@@ -133,6 +133,7 @@ function setup(skillRoots?: string[]) {
     failStart: false,
     failStop: false,
     startGate: undefined as ReturnType<typeof gate> | undefined,
+    activityGate: undefined as ReturnType<typeof gate> | undefined,
   };
   /** What each skills sync sent, and the order skill syncs and T3 starts happened in. */
   const synced: { skills: { name: string; files?: unknown[] }[]; instructions: { agent: string; text: string }[] }[] = [];
@@ -183,7 +184,11 @@ function setup(skillRoots?: string[]) {
       if (command.includes("well-known")) return server.running ? ok(JSON.stringify({ orchestrationProtocolVersion: 2 })) : failed;
       if (command.startsWith("rm -f ")) for (const path of command.slice(6).split(" ")) delete files[path];
       if (command.includes(" schedule ||")) return ok(opencode.schedule);
-      if (command.includes("/api/session/active")) return ok(opencode.answer ?? (opencode.busy ? "busy" : "idle"));
+      if (command.includes("/api/session/active")) {
+        const answer = opencode.answer ?? (opencode.busy ? "busy" : "idle");
+        if (opencode.activityGate) await opencode.activityGate.promise;
+        return ok(answer);
+      }
       // As skills.mjs does, minus the files.
       if (command.includes("skills.mjs")) {
         const incoming = JSON.parse(files[command.split(" ").at(-1)!]!) as {
@@ -1477,6 +1482,25 @@ describe("idle sleep", () => {
       t3.release();
     }
     await until(() => !!fleet.backend(vm.id));
+  });
+
+  test("a late idle probe cannot erase the timer sampled during manual sleep", async () => {
+    const { fleet, store, opencode } = idleFleet();
+    const vm = await fleet.create();
+    await fleet.ensure(vm.id);
+    await fleet.opencode(vm.id);
+    opencode.activityGate = gate();
+    const probe = fleet.openCodeBusy(vm.id);
+    const due = later();
+    opencode.schedule = String(due);
+    try {
+      await fleet.sleep(vm.id);
+      expect(store.snapshot(vm.id, "opencode_due")).toBe(due);
+    } finally {
+      opencode.activityGate.release();
+    }
+    expect(await probe).toBe(false);
+    expect(store.snapshot(vm.id, "opencode_due")).toBe(due);
   });
 
   test("manual sleep saves a newly scheduled OpenCode timer even during active work", async () => {

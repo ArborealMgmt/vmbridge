@@ -68,10 +68,19 @@ export class EventFeed {
   }
 
   async run(open: (signal: AbortSignal) => Promise<Response>, slept: AbortSignal) {
+    // Queue readers synchronously on sleep. A replacement server can accept a prompt before fetch finishes cancelling.
+    const detach = () => {
+      this.unlist();
+      this.stop.abort();
+      for (const reader of this.members) reader.ended(!!this.welcome && slept.aborted && this.complete);
+      this.members.clear();
+      this.ready.resolve();
+    };
+    slept.addEventListener("abort", detach, { once: true });
     try {
       const response = await open(this.stop.signal);
       const first = response.ok && response.body && (await handshake(response.body));
-      if (!first) return;
+      if (!first || this.stop.signal.aborted) return;
       const event = JSON.parse(first.text.slice("data:".length)) as Welcome;
       if (event.type !== "server.connected") return;
       this.welcome = event;
@@ -82,11 +91,8 @@ export class EventFeed {
     } catch {
       // A closed preview ends the subscription. Only sleep can transparently reconnect it.
     } finally {
-      this.unlist();
-      this.stop.abort();
-      for (const reader of this.members) reader.ended(!!this.welcome && slept.aborted && this.complete);
-      this.members.clear();
-      this.ready.resolve();
+      slept.removeEventListener("abort", detach);
+      if (!slept.aborted) detach();
     }
   }
 
