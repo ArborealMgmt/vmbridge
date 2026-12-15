@@ -180,7 +180,7 @@ export const setupStampPath = `${root}/setup-stamp`;
  * OpenCode's clients speak its 2.x API, which npm ships as @opencode/cli. npm's opencode-ai is the 1.x line, which
  * T3's own OpenCode agent keeps using, so this one gets its own folder.
  */
-export const openCodeCliVersion = "2.4.2";
+export const openCodeCliVersion = "2.5.1";
 export const openCodeDir = `${root}/opencode`;
 export const openCodeCli = `${openCodeDir}/cli/bin/opencode`;
 /**
@@ -188,7 +188,18 @@ export const openCodeCli = `${openCodeDir}/cli/bin/opencode`;
  * again, so it holds a lock: a start waits for an install already running instead of racing it. Its own npm cache keeps
  * it from waiting on the cache lock of setup's install running beside it.
  */
-export const installOpenCodeCli = `(command -v flock >/dev/null && flock 9; ${openCodeCli} --version 2>/dev/null | grep -qxF "opencode v${openCodeCliVersion}" || npm install -g --prefix ${openCodeDir}/cli --cache ${openCodeDir}/npm-cache --no-audit --no-fund --loglevel=error @opencode/cli@${openCodeCliVersion} >&2) 9>${openCodeDir}/cli.lock`;
+const checkedCli = `${openCodeDir}/cli/checked-version`;
+const cliReady = `[[ -x ${openCodeCli} && ${checkedCli} -nt ${openCodeCli} && "$(<${checkedCli})" == "${openCodeCliVersion}" ]]`;
+// Checking --version boots the CLI. Setup and the launcher share a single check, even if they race.
+export const installOpenCodeCli = `if ! ${cliReady}; then
+  (
+    command -v flock >/dev/null && flock 9
+    ${cliReady} && exit 0
+    ${openCodeCli} --version 2>/dev/null | grep -qxF "opencode v${openCodeCliVersion}" ||
+      npm install -g --prefix ${openCodeDir}/cli --cache ${openCodeDir}/npm-cache --no-audit --no-fund --loglevel=error @opencode/cli@${openCodeCliVersion} >&2 || exit 1
+    printf %s ${openCodeCliVersion} > ${checkedCli}
+  ) 9>${openCodeDir}/cli.lock
+fi`;
 
 /**
  * Idempotent: installs Node when missing, the exact `t3` version, the agent CLIs, gh, and Git access. Connecting skips

@@ -64,8 +64,14 @@ test("the upgrade enables existing devices and pending links once, then preserve
   const clients = new Clients(db);
   const device = clients.exchange(clients.createLink("Laptop").token)!;
   const pending = clients.createLink("Phone");
-  db.exec("ALTER TABLE clients DROP COLUMN manage_links; ALTER TABLE pairing_links DROP COLUMN manage_links;");
-  db.run("DELETE FROM migrations WHERE version = ?", migrations.length);
+  // Roll back the OpenCode timer and device permissions before replaying both migrations.
+  db.exec(
+    "ALTER TABLE vm_snapshots DROP COLUMN opencode_due; ALTER TABLE clients DROP COLUMN manage_links; ALTER TABLE pairing_links DROP COLUMN manage_links;",
+  );
+  db.run(
+    "DELETE FROM migrations WHERE version > ?",
+    migrations.findIndex((sql) => sql.includes("ADD COLUMN manage_links")),
+  );
   db.run("INSERT INTO settings (key, value) VALUES ('linkManagers', '[]')");
   migrate(db);
   const id = clients.authenticate(device)!.id;

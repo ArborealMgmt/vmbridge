@@ -122,7 +122,7 @@ const sendable = (code: number) => code === 1000 || (code >= 3000 && code <= 499
  * so the client still tells a closed tab from a dropped link. What the client sends before `attach` gives the VM's side
  * is held. Nothing the VM sends can come before the client's socket opens: Bun and Workers open it during the upgrade.
  */
-function relay(ended: () => void) {
+function relay(ended: () => void, open?: () => Promise<WebSocket | null>, input?: () => void) {
   let client: ViewerSocket | undefined;
   let vm: WebSocket | undefined;
   /** What the client sent before the VM's side was attached. */
@@ -132,32 +132,51 @@ function relay(ended: () => void) {
   const end = (code: number, reason: string) => {
     if (done) return;
     done = true;
+    viewer.received = () => {};
     ended();
     vm?.close();
     client?.close(code, reason);
+    client = undefined;
   };
 
   const attach = (socket: WebSocket) => {
     if (done) return socket.close();
     vm = socket;
-    // Listeners, not onmessage and onclose, which Workers' WebSocket lacks.
-    socket.addEventListener("message", (event: MessageEvent<unknown>) => {
+    const receive = (event: MessageEvent<unknown>) => {
+      if (typeof event.data === "string" && client?.sendText) {
+        client.sendText(event.data);
+        return;
+      }
       const data = payload(event.data);
       if (data !== null) client?.send(data);
-    });
+    };
+    // Bun delivers messages directly to the handler. Worker sockets expose only event listeners.
+    if (typeof Bun !== "undefined" && socket instanceof WebSocket) socket.onmessage = receive;
+    else socket.addEventListener("message", receive);
     socket.addEventListener("close", (event: CloseEvent) => end(sendable(event.code) ? event.code : 1011, event.reason));
     socket.addEventListener("error", () => end(1011, "Ended"));
-    for (const data of early.splice(0)) socket.send(data);
+    viewer.received = (data) => {
+      socket.send(data);
+      input?.();
+    };
+    for (const data of early) socket.send(data);
+    early.length = 0;
   };
 
   const viewer: Viewer = {
     opened: (socket) => {
+      if (done) return socket.close(1001, "Ended");
       client = socket;
+      open?.().then(
+        (vm) => (vm ? attach(vm) : end(goneCode, "tab closed")),
+        // The reason could name the VM's address.
+        () => end(1011, "Unavailable"),
+      );
     },
     received: (data) => {
+      input?.();
       const chunk = payload(data);
       if (chunk === null) return;
-      if (vm) return vm.send(chunk);
       earlyBytes += typeof chunk === "string" ? chunk.length : chunk.byteLength;
       if (earlyBytes > earlyLimit) return end(1008, "Too much before the stream opened");
       early.push(chunk);
@@ -174,17 +193,9 @@ function relay(ended: () => void) {
  * A preview tab's stream: JPEG frames and JSON messages from the T3 server on the tab's VM. `open` opens the VM's
  * side once the client's is open, or gives null when the VM is not awake, which means its tabs are gone.
  */
-export function previewRelay(open: () => Promise<WebSocket | null>, ended: () => void) {
-  const { viewer, end, attach } = relay(ended);
-  const opened: Viewer["opened"] = (socket) => {
-    viewer.opened(socket);
-    open().then(
-      (vm) => (vm ? attach(vm) : end(goneCode, "tab closed")),
-      // The reason could name the VM's address.
-      () => end(1011, "Unavailable"),
-    );
-  };
-  return { viewer: { ...viewer, opened }, end };
+export function previewRelay(open: () => Promise<WebSocket | null>, ended: () => void, input?: () => void) {
+  const { viewer, end } = relay(ended, open, input);
+  return { viewer, end };
 }
 
 /**

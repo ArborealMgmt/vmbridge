@@ -17,11 +17,32 @@ import { hasLiveWork, type Shell } from "./gateway/types.ts";
 import type { Skills } from "./skills.ts";
 import { Bases } from "./vm/bases.ts";
 import { newToken } from "./auth/tokens.ts";
-import { findWorktreeProgram, fixWorktreeLinks, listWorktreesProgram, NoOpenCodeKey, openCodeBusy, OpenCodeServer, opencodePort, devRelayHeaders, devRelayPort, devRelayProgram, readWorktreeState, removeWorktreeProgram, startOpenCode, stopOpenCode, worktreeName, worktreePath, worktreeStateProgram, type WorktreeState } from "./vm/opencode.ts";
+import {
+  findWorktreeProgram,
+  fixWorktreeLinks,
+  listWorktreesProgram,
+  openCodeBusy,
+  openCodeSchedule,
+  OpenCodeServer,
+  opencodePort,
+  devRelayHeaders,
+  devRelayPort,
+  devRelayProgram,
+  readWorktreeState,
+  removeWorktreeProgram,
+  startOpenCode,
+  stopOpenCode,
+  worktreeName,
+  worktreePath,
+  worktreeStateProgram,
+  type WorktreeState,
+} from "./vm/opencode.ts";
 import { syncSkills } from "./vm/skills.ts";
 import { checkoutRoot, cloneProgram, credentialsFingerprint, prepareVm, quote, readCodexAuth, root, runProgram, resolveT3Version, startT3, t3Port, writeCodexAuth, writeCredentials, type VmCredentials } from "./vm/runtime.ts";
 
 type FleetEvents = {
+  /** The VM can serve OpenCode, even if T3 has not connected yet. */
+  prepared: [vmId: string];
   /** A VM's T3 server is connected and subscribed. */
   awake: [vmId: string];
   /** A VM went to sleep, disconnected, or was removed. */
@@ -159,7 +180,7 @@ export class Fleet extends EventEmitter<FleetEvents> {
   /** T3 knowing each project on each VM, by `vmId:projectId`, checked once while VM Bridge runs (see `registered`). */
   private readonly registrations = new Map<string, Promise<void>>();
   /** OpenCode on awake VMs, from its first use until the VM goes offline. */
-  private readonly opencodes = new Map<string, Promise<OpenCodeServer>>();
+  private readonly opencodes = new Map<string, OpenCodeServer | Promise<OpenCodeServer>>();
   /** VMs being woken for OpenCode (see `machine`), whose server starts while the wake prepares the VM. */
   private readonly openCodeWakes = new Set<string>();
   /** Machines woken from a sleep that ends their processes, so nothing of OpenCode runs there until VM Bridge starts it. */
@@ -282,9 +303,9 @@ export class Fleet extends EventEmitter<FleetEvents> {
   }
 
   /** Holds a VM awake while a request runs. Call the result once to release. */
-  lease(vmId: string): () => void {
+  lease(vmId: string, { touch = true } = {}): () => void {
     this.leases.set(vmId, (this.leases.get(vmId) ?? 0) + 1);
-    this.touch(vmId);
+    if (touch) this.touch(vmId);
     let released = false;
     return () => {
       if (released) return;
@@ -713,6 +734,12 @@ export class Fleet extends EventEmitter<FleetEvents> {
   ): Promise<Backend> {
     const signal = wake?.controller?.signal;
     signal?.throwIfAborted();
+    // Resolve the provider URL while reading credentials and preparing the checkout.
+    if (this.openCodeWakes.has(vm.id)) {
+      const preview = this.openCodePreview(vm.provider, box);
+      preview.catch(() => {});
+      this.openCodePreviews.set(box, preview);
+    }
     // Codex on this VM may have refreshed its own tokens while VM Bridge could not reach it. Refreshing here with the
     // refresh token that retired would fail, so take the VM's first. Otherwise `prepareVm` keeps the newer file.
     if (this.agents.codexDue()) {
@@ -724,11 +751,6 @@ export class Fleet extends EventEmitter<FleetEvents> {
     const fingerprint = credentialsFingerprint(credentials, this.store.encryption);
     this.emit("wakeDetail", vm.id, "Preparing the VM");
     signal?.throwIfAborted();
-    if (this.openCodeWakes.has(vm.id)) {
-      const preview = this.openCodePreview(vm.provider, box);
-      preview.catch(() => {});
-      this.openCodePreviews.set(box, preview);
-    }
     // Woken for OpenCode on a VM it ran on before, so its files and sign-ins are there: it starts beside the preparing.
     const early = this.openCodeWakes.has(vm.id) && vm.opencodePassword && !this.opencodes.has(vm.id) ? this.openCodeFlight(vm.id, () => {}, box) : undefined;
     // A preview failure must not let cleanup race a command still writing to the VM.
@@ -774,6 +796,7 @@ export class Fleet extends EventEmitter<FleetEvents> {
       wake.controller = undefined;
       wake.prepared.resolve(box);
     }
+    this.emit("prepared", vm.id);
     this.emit("wakeDetail", vm.id, "Starting T3");
     let server = await startT3(box, vm.t3Token, restart, setup.t3);
     watch.lap("start T3, session");
@@ -1000,6 +1023,11 @@ export class Fleet extends EventEmitter<FleetEvents> {
       await backend?.close();
       this.emit("offline", vmId);
       try {
+        // Idle sleep already sampled the schedule. An explicit sleep must proceed even if the probe fails.
+        if (!idle && vm.opencodePassword) {
+          const at = await openCodeSchedule(box).catch(() => undefined);
+          if (at !== undefined) this.store.saveSnapshot(vmId, "opencode_due", at);
+        }
         await this.sleepBox(vmId, driver, box);
         this.emit("changed");
         const durationMs = Math.round(performance.now() - started);
@@ -1114,10 +1142,14 @@ export class Fleet extends EventEmitter<FleetEvents> {
    */
   async opencode(vmId: string, detail: (text: string) => void = () => {}): Promise<OpenCodeServer> {
     const cached = this.opencodes.get(vmId);
-    const server = await cached?.catch(() => null);
-    if (server && !server.expiring) return server;
-    if (cached && this.opencodes.get(vmId) === cached) this.opencodes.delete(vmId);
-    return this.opencodes.get(vmId) ?? this.openCodeFlight(vmId, detail);
+    if (cached instanceof Promise || (cached && !cached.expiring)) return cached;
+    return this.openCodeFlight(vmId, detail);
+  }
+
+  /** The common request needs neither a wake nor a timer while the preview is valid. */
+  readyOpenCode(vmId: string) {
+    const server = this.opencodes.get(vmId);
+    return server && !(server instanceof Promise) && this.machineReady(vmId) && !server.expiring ? server : null;
   }
 
   private openCodePreview(provider: ProviderId, box: Box) {
@@ -1130,9 +1162,14 @@ export class Fleet extends EventEmitter<FleetEvents> {
     // Not under the VM's lock, which a wake holds until T3 answers. The lease keeps the VM from sleeping or restarting.
     const flight = this.exclusive(`opencode:${vmId}`, () => this.startOpenCode(vmId, detail, box));
     this.opencodes.set(vmId, flight);
-    flight.catch(() => {
-      if (this.opencodes.get(vmId) === flight) this.opencodes.delete(vmId);
-    });
+    flight.then(
+      (server) => {
+        if (this.opencodes.get(vmId) === flight) this.opencodes.set(vmId, server);
+      },
+      () => {
+        if (this.opencodes.get(vmId) === flight) this.opencodes.delete(vmId);
+      },
+    );
     return flight;
   }
 
@@ -1142,16 +1179,15 @@ export class Fleet extends EventEmitter<FleetEvents> {
    * after VM Bridge restarts, it makes one from a preview of OpenCode's port, which fails its requests while nothing listens.
    */
   async runningOpenCode(vmId: string): Promise<OpenCodeServer | null> {
-    const vm = this.store.vm(vmId);
     const box = this.machineReady(vmId) ? this.boxes.get(vmId) : undefined;
-    const password = vm?.opencodePassword;
-    if (!vm || !box || !password) return null;
-    const flight = this.opencodes.get(vmId);
-    // A start still under way loses to `null`, which is listed second. One that finished wins, being listed first.
-    const started = flight ? await Promise.race([flight, null]).catch(() => null) : null;
-    if (started && !started.expiring) return started;
+    if (!box) return null;
+    const started = this.readyOpenCode(vmId);
+    if (started) return started;
     const kept = await this.openCodeReaders.get(box)?.catch(() => null);
     if (kept && !kept.expiring) return kept;
+    const vm = this.store.openCodeVm(vmId);
+    const password = vm?.opencodePassword;
+    if (!vm || !password) return null;
     const driver = this.driver(vm.provider);
     const reader = (driver.preview ? driver.preview(box, opencodePort) : box.preview(opencodePort)).then(
       (preview) => new OpenCodeServer(vmId, preview, password, this.openSocket),
@@ -1162,19 +1198,15 @@ export class Fleet extends EventEmitter<FleetEvents> {
 
   /** Drops what VM Bridge knows of a VM's OpenCode, such as after it stopped answering. The next request checks again. */
   forgetOpenCode(vmId: string, server: OpenCodeServer) {
-    void this.opencodes.get(vmId)?.then((current) => {
-      if (current === server) this.opencodes.delete(vmId);
-    }, () => {});
+    if (this.opencodes.get(vmId) === server) this.opencodes.delete(vmId);
   }
 
   private async startOpenCode(vmId: string, detail: (text: string) => void, waking?: Box): Promise<OpenCodeServer> {
-    const vm = this.store.vm(vmId);
+    const vm = this.store.openCodeVm(vmId);
     const box = waking ?? (this.machineReady(vmId) ? this.boxes.get(vmId) : undefined);
     if (!vm || !box) throw new Error(`VM ${vmId} is not awake.`);
-    const release = this.lease(vmId);
-    // It starts in the first checkout this VM holds. Clients can work in any folder on the VM, such as another
-    // repository's checkout or a worktree.
-    const checkout = this.store.projects().flatMap((project) => project.vms).find((entry) => entry.vmId === vmId)?.checkoutPath ?? checkoutRoot;
+    // Failed scheduled starts must not keep an otherwise idle machine alive.
+    const release = this.lease(vmId, { touch: false });
     const password = vm.opencodePassword ?? newToken();
     if (!vm.opencodePassword) this.store.updateVm(vmId, { opencodePassword: password });
     const started = performance.now();
@@ -1185,15 +1217,30 @@ export class Fleet extends EventEmitter<FleetEvents> {
     try {
       // OpenCode outlives VM Bridge, so after a restart it may run already: one request through the preview says so,
       // where the start program takes several. Not on a machine just woken from a sleep that ended it.
-      if (vm.opencodePassword && !this.restarted.has(box)) {
+      // Only the first start after a boot without retained memory can assume the previous process is gone.
+      const freshBoot = this.restarted.delete(box);
+      if (vm.opencodePassword && !freshBoot) {
         const running = new OpenCodeServer(vmId, await preview, password, this.openSocket);
-        if (await running.answers()) return running;
+        if (await running.answers()) {
+          this.touch(vmId);
+          return running;
+        }
       }
-      await startOpenCode(box, password, checkout, detail);
+      // It starts in the first checkout this VM holds. Clients can work in any folder on the VM, such as another
+      // repository's checkout or a worktree.
+      const checkout =
+        this.store
+          .projects()
+          .flatMap((project) => project.vms)
+          .find((entry) => entry.vmId === vmId)?.checkoutPath ?? checkoutRoot;
+      const state = await startOpenCode(box, password, checkout, detail, freshBoot);
+      const server = new OpenCodeServer(vmId, await preview, password, this.openSocket, state === "deferred" ? Date.now() + 60_000 : undefined);
+      if (state === "listening" && !(await server.answers())) throw new Error("OpenCode did not answer its startup check.");
+      this.touch(vmId);
       this.traffic.record({ kind: "provider", operation: "start OpenCode", vmId, status: "ok", durationMs: Math.round(performance.now() - started) });
-      return new OpenCodeServer(vmId, await preview, password, this.openSocket);
+      return server;
     } catch (error) {
-      if (!(error instanceof NoOpenCodeKey)) this.traffic.record({ kind: "provider", operation: "start OpenCode", vmId, status: "error", reason: message(error) });
+      this.traffic.record({ kind: "provider", operation: "start OpenCode", vmId, status: "error", reason: message(error) });
       throw error;
     } finally {
       release();
@@ -1205,8 +1252,14 @@ export class Fleet extends EventEmitter<FleetEvents> {
    * matters. A VM that could not be asked counts as busy, as T3 counts when it cannot be asked.
    */
   async openCodeBusy(vmId: string) {
-    const box = this.box(vmId);
-    return box ? openCodeBusy(box).catch(() => true) : false;
+    const backend = this.backend(vmId);
+    const box = backend && this.boxes.get(vmId);
+    if (!box) return false;
+    return openCodeBusy(box, (at) => {
+      // Sleep detaches the backend before sampling timers. Ignore outstanding probes from the previous connection.
+      if (this.backend(vmId) !== backend) return;
+      if (this.store.snapshot<number>(vmId, "opencode_due") !== at) this.store.saveSnapshot(vmId, "opencode_due", at);
+    }).catch(() => true);
   }
 
   /** Extends provider-side auto-stop timers while agents work. */

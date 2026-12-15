@@ -418,6 +418,7 @@ export const migrations = [
   ALTER TABLE clients ADD COLUMN manage_links INTEGER NOT NULL DEFAULT 1;
   DELETE FROM settings WHERE key = 'linkManagers';
   `,
+  `ALTER TABLE vm_snapshots ADD COLUMN opencode_due TEXT;`,
 ];
 
 /**
