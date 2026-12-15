@@ -88,6 +88,11 @@ scheduled OpenCode automations when the budget allows. Active event triggers kee
   more
 - [docs/PROVIDERS.md](docs/PROVIDERS.md): sizes and notes for each provider
 - [docs/cloudflare.md](docs/cloudflare.md): running on Cloudflare Workers
+- [docs/T3-COMPATIBILITY.md](docs/T3-COMPATIBILITY.md): which T3 Code methods and routes VM Bridge supports
+
+## Sponsors and supporters
+
+[![Greptile: The War on Bugs](https://www.greptile.com/badge.svg)](https://www.greptile.com/?utm_source=oss_badge&utm_medium=readme&utm_campaign=greptile_for_open_source)
 
 ## License
 
