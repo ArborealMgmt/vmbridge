@@ -1,3 +1,5 @@
+import type { Preview } from "@opencoredev/sandbox-sdk";
+import type { ProviderId } from "@vmbridge/contracts";
 import { createHash } from "node:crypto";
 import { newToken } from "../auth/tokens.ts";
 import { isBundleUpload, peerRequestBytes, targetOrigin } from "../vm/peer-agent.ts";
@@ -25,6 +27,11 @@ export function supported(environment: Wire | undefined) {
   return caps?.mcpModeLimitHeader === true && caps.linkFence === true && caps.peerLinkPairingCodes === true && caps.linkThreadStream === true;
 }
 
+export function needsPeerTunnel(provider: ProviderId | undefined, preview?: Preview) {
+  // Instabox rewrites the preview origin, so T3 rejects that URL as the OAuth resource.
+  return provider === "instabox" || new Headers(preview?.headers).has("authorization");
+}
+
 const context = (id: string, target: Identity) => JSON.stringify(["inbound", id, target.vmId, target.environmentId]);
 
 /** Verify the live preview before sending a credential, even when the VM's cached config matches. */
@@ -37,8 +44,7 @@ export async function destination(hub: Hub, target: Target, signal: AbortSignal,
   const backend = wake ? await hub.fleet.ensure(vmId) : hub.fleet.backend(vmId);
   if (!backend || backend.vmId !== vmId) throw new Error();
   const preview = backend.peerPreview();
-  const headers = new Headers(preview.headers);
-  const tunnel = headers.has("authorization");
+  const tunnel = needsPeerTunnel(hub.store.vmLabel(vmId)?.provider, preview);
   const channel = tunnel ? await hub.inboundChannel?.(backend, environmentId) : undefined;
   if (tunnel && !channel) throw new Error();
   const check = () => {
@@ -47,7 +53,7 @@ export async function destination(hub: Hub, target: Target, signal: AbortSignal,
   };
   const send = (path: string, body?: string | URLSearchParams | ArrayBuffer, extra?: Headers) => {
     check();
-    const requestHeaders = new Headers(channel ? undefined : headers);
+    const requestHeaders = new Headers(channel ? undefined : preview.headers);
     extra?.forEach((value, key) => requestHeaders.set(key, value));
     if (typeof body === "string") requestHeaders.set("content-type", "application/json");
     if (channel) {

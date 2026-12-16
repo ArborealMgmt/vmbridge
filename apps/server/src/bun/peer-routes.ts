@@ -51,7 +51,7 @@ export class PrivatePeers implements PeerRoutes {
     // A pending sign-in cannot resume without its in-memory grant.
     const saved = this.routes();
     if (saved.some((route) => !route.bearerHash)) hub.settings.set("peerRoutes", saved.filter((route) => route.bearerHash));
-    // A provider may own Authorization. Peer tokens must reach T3 inside its private tunnel.
+    // The tunnel preserves T3's OAuth origin and keeps peer tokens out of provider headers.
     hub.inboundChannel = async (backend, environmentId) => {
       const id = backend.vmId;
       if (this.closed || hub.fleet.backend(id) !== backend) throw new Error("Disconnected VM.");

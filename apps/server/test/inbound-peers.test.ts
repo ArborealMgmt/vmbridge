@@ -1,6 +1,7 @@
 import { afterEach, expect, test } from "bun:test";
 import { createHash } from "node:crypto";
 import { EventEmitter } from "node:events";
+import type { ProviderId } from "@vmbridge/contracts";
 import { Clients } from "../src/auth/clients.ts";
 import { openDatabase } from "../src/bun/sqlite.ts";
 import type { Fleet } from "../src/fleet.ts";
@@ -11,6 +12,7 @@ import { Settings } from "../src/settings.ts";
 import { Store } from "../src/store.ts";
 import type { Traffic } from "../src/traffic.ts";
 import { Backend } from "../src/vm/backend.ts";
+import { targetOrigin } from "../src/vm/peer-agent.ts";
 import { testEncryption } from "./key.ts";
 
 const cleanups: (() => void)[] = [];
@@ -26,11 +28,12 @@ const mode = "approval-required/plan";
 const sender = "mac/parent/Task";
 const pin = { projectId: "shared", vmId: "two", senderEnvironmentId: "mac", senderThreadId: "parent" };
 
-function setup() {
+function setup(provider: ProviderId = "aws") {
   const db = openDatabase(":memory:");
   const store = new Store(db, testEncryption);
   const settings = new Settings(db);
   const backends = new Map<string, Backend>();
+  const nativeUrls = new Map<string, string>();
   const calls: { vm: string; path: string; auth: string | null; body: string; limit: string | null; sender: string | null }[] = [];
   const identities = new Map<string, string>();
   const awake = new Set(["one", "two"]);
@@ -47,7 +50,7 @@ function setup() {
       capabilities: { mcpModeLimitHeader: true, linkFence: true, linkThreadStream: true, peerLinkPairingCodes: true },
     };
     identities.set(vm, environment.environmentId);
-    store.insertVm({ id: vm, name: vm, provider: "aws", size: "medium", state: "ready", createdAt: backends.size });
+    store.insertVm({ id: vm, name: vm, provider, size: "medium", state: "ready", createdAt: backends.size });
     store.updateVm(vm, { sandboxId: vm });
     store.saveSnapshot(vm, "config", { environment });
     store.addProjectVm("shared", vm);
@@ -67,7 +70,8 @@ function setup() {
         if (path === "/oauth/mcp/register") return Response.json({ client_id: vm }, { status: 201 });
         if (path === "/oauth/mcp/decision") {
           const { authorization, decision } = JSON.parse(body);
-          if (decision.code !== "code-" + vm || decision.access !== access || authorization.resource !== new URL(request.url).origin + "/mcp")
+          const origin = provider === "instabox" ? targetOrigin : new URL(request.url).origin;
+          if (decision.code !== "code-" + vm || decision.access !== access || authorization.resource !== origin + "/mcp")
             return new Response(null, { status: 400 });
           return Response.json({ redirectTo: redirect + "?code=approved&state=" + authorization.state });
         }
@@ -112,6 +116,7 @@ function setup() {
     cleanups.push(() => {
       void server.stop(true);
     });
+    nativeUrls.set(vm, server.url.origin);
     backends.set(
       vm,
       new Backend(vm, { url: server.url.href }, "admin-" + vm, async () => {
@@ -238,6 +243,8 @@ function setup() {
     clients,
     settings,
     identities,
+    hub,
+    nativeUrls,
     awake,
     sleep,
     wakes,
@@ -254,6 +261,27 @@ async function value(response: Response) {
   expect(response.status).toBe(200);
   return ((await response.json()) as { result: { structuredContent: Wire } }).result.structuredContent;
 }
+
+test("Instabox peers use T3's private loopback origin through the tunnel", async () => {
+  const t = setup("instabox");
+  t.sleep("two");
+  expect((await t.issue()).status).toBe(400);
+  const tunneled: string[] = [];
+  t.hub.inboundChannel = async (backend, environmentId) => {
+    expect(environmentId).toBe("env-" + backend.vmId);
+    return (path, method, headers, body, signal) => {
+      tunneled.push(path);
+      return fetch(t.nativeUrls.get(backend.vmId)! + path, { method, headers, body, signal });
+    };
+  };
+  const { call, id } = await t.link();
+  expect((await value(await call("t3_project_list", {}))).projects).toEqual([{ id: "shared" }, { id: "one" }]);
+  expect((await t.send("/api/auth/pairing-links/revoke", { id }, t.manager)).status).toBe(200);
+  for (const path of ["/oauth/mcp/register", "/oauth/mcp/decision", "/oauth/mcp/token", "/mcp", "/oauth/mcp/revoke"]) {
+    expect(tunneled).toContain(path);
+  }
+  expect(t.wakes).toEqual([]);
+});
 
 test("only a current manager's peer grant works once, for the selected access and PKCE verifier", async () => {
   const t = setup();

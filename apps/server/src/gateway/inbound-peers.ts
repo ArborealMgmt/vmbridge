@@ -6,6 +6,7 @@ import { PeerMcp } from "./peer-mcp.ts";
 import {
   challenge,
   destination,
+  needsPeerTunnel,
   prepareTarget,
   redeemTarget,
   redirectUri,
@@ -68,9 +69,8 @@ function candidate(hub: Hub, vm: VmRow, manager: string): Approval | undefined {
   const environmentId = str(environment?.environmentId);
   if (vm.state === "gone" || !environmentId || !supported(environment)) return;
   const preview = hub.fleet.backend(vm.id)?.peerPreview();
-  if (preview) {
-    if (!hub.inboundChannel && new Headers(preview.headers).has("authorization")) return;
-  } else if (vm.state !== "sleeping" || !vm.sandboxId) return;
+  if (!hub.inboundChannel && needsPeerTunnel(vm.provider, preview)) return;
+  if (!preview && (vm.state !== "sleeping" || !vm.sandboxId)) return;
   return { vmId: vm.id, environmentId, sealed: null, manager };
 }
 
