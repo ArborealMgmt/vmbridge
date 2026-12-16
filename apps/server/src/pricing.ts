@@ -39,7 +39,23 @@ const daytonaDisk = { small: 3, medium: 8, large: 10 };
 // Disk sizes of the Vast.ai sizes (see providers/vast.ts).
 const vastDisk = { small: 40, medium: 60, large: 100 };
 
+// Agent37's default disk for each shape VM Bridge creates, which it reserves and bills running or asleep.
+const agent37Disk = { small: 4, medium: 6, large: 12 };
+const agent37DiskGibHour = 0.08 / hoursPerMonth;
+
 const published: Record<ProviderId, Published> = {
+  // Default (gVisor) instances. Agent37 publishes monthly rates and meters them per minute over 730 hours.
+  agent37: {
+    currency: "USD",
+    source: "https://www.agent37.com/docs/agents-api/billing",
+    asOf: "2026-12-17",
+    running: { vcpuHour: 0.8 / hoursPerMonth, gibHour: 0.7 / hoursPerMonth, diskGibHour: agent37DiskGibHour, diskGib: agent37Disk },
+    asleep: { diskGibHour: agent37DiskGibHour, diskGib: agent37Disk },
+    storageGibMonth: 0.08,
+    sleeping: "Sleeping VMs pay for their reserved disk only.",
+    snapshots: "A snapshot is a stopped copy of the VM, which pays for its reserved disk.",
+    plans: "Prepaid wallet, billed per minute. $5 free credit when a card is added, and up to 32 GB of memory awake at once until the first top-up.",
+  },
   // The user's own instances: VM Bridge reads each one's price from AWS when it wakes (see providers/aws.ts).
   aws: {
     currency: "USD",

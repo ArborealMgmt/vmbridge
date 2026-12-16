@@ -8,6 +8,7 @@ import { railway } from "@opencoredev/sandbox-sdk/railway";
 import { superserve } from "@opencoredev/sandbox-sdk/superserve";
 import type { ProviderId } from "@vmbridge/contracts";
 import { Sandbox } from "railway";
+import { agent37Provider } from "./agent37.ts";
 import { awsProvider } from "./aws.ts";
 import { boatProvider } from "./boat.ts";
 import { boxdWeb, useBoxdWeb } from "./boxd-web.ts";
@@ -306,6 +307,7 @@ const superserveProvider: ProviderDefinition = {
 };
 
 export const providers: Record<ProviderId, ProviderDefinition> = {
+  agent37: agent37Provider,
   aws: awsProvider,
   boat: boatProvider,
   boxd: boxdProvider,
