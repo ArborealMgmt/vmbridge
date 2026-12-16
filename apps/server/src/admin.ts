@@ -3,7 +3,6 @@ import {
   agentKinds,
   machineNameMaxLength,
   providerIds,
-  vmSizes,
   type LiveMessage,
   type BridgeNetworkInfo,
   type Overview,
@@ -33,7 +32,7 @@ import { githubName } from "./gateway/repos.ts";
 import { agentKind, agentName } from "./gateway/agents.ts";
 import { str, threadActivity } from "./gateway/types.ts";
 import { BoatSignInError, type BoatSignIn } from "./providers/boat-sign-in.ts";
-import { hasScreen, providerEnabled, providers } from "./providers/index.ts";
+import { hasScreen, hasSize, providerEnabled, providers, sizeOf } from "./providers/index.ts";
 import { envVars, machineName, saveEnvVars, type Secrets, type Settings } from "./settings.ts";
 import { InstructionsError, isInstructionName } from "./instructions.ts";
 import { SkillError, type Skills } from "./skills.ts";
@@ -101,7 +100,6 @@ export class BadRequest extends Error {}
 const json = (value: unknown, status = 200) => Response.json(value, { status, headers: { "cache-control": "no-store" } });
 const loggedIn = (cookie: string) => new Response(JSON.stringify({ ok: true }), { headers: { "content-type": "application/json", "set-cookie": cookie } });
 const isProvider = (id: unknown): id is ProviderId => (providerIds as readonly unknown[]).includes(id);
-const isSize = (size: unknown): size is VmSize => (vmSizes as readonly unknown[]).includes(size);
 
 /** Whether a browser sent this from a page on the address it was sent to. Browsers send Origin with every POST. */
 function sameOrigin(request: Request) {
@@ -422,7 +420,11 @@ export class Admin {
         if (seen.has(repo.toLowerCase())) throw new BadRequest(`${repo} is listed twice.`);
         seen.add(repo.toLowerCase());
         if (rule.provider !== null && !isProvider(rule.provider)) throw new BadRequest("Unknown provider.");
-        if (rule.size !== null && !isSize(rule.size)) throw new BadRequest("Pick small, medium or large.");
+        // A rule that names no provider keeps its size when the default provider changes, as it applies again on one
+        // that has it (see Fleet.placement).
+        const size = rule.size;
+        const known = typeof size === "string" && (rule.provider ? hasSize(rule.provider, size) : providerIds.some((id) => hasSize(id, size)));
+        if (size !== null && !known) throw new BadRequest("Pick one of the provider's sizes.");
         return { repo, provider: rule.provider, size: rule.size };
       });
       settings.set("repoRules", parsed);
@@ -543,9 +545,15 @@ export class Admin {
 
     if (path === "/settings" && method === "PUT") {
       const input = await body(request);
-      if (input.vmSize !== undefined) {
-        if (input.vmSize !== null && !isSize(input.vmSize)) throw new BadRequest("Pick default, small, medium or large.");
-        settings.set("vmSize", input.vmSize);
+      if (input.vmSizes !== undefined) {
+        if (typeof input.vmSizes !== "object" || input.vmSizes === null) throw new BadRequest("Send a size for each provider.");
+        const sizes: Partial<Record<ProviderId, VmSize>> = {};
+        for (const [provider, size] of Object.entries(input.vmSizes)) {
+          if (!isProvider(provider)) throw new BadRequest("Unknown provider.");
+          if (typeof size !== "string" || !hasSize(provider, size)) throw new BadRequest(`Pick one of ${providers[provider].label}'s sizes.`);
+          sizes[provider] = size;
+        }
+        settings.set("vmSizes", sizes);
       }
       if (input.idleMinutes !== undefined) {
         const minutes = Number(input.idleMinutes);
@@ -570,7 +578,7 @@ export class Admin {
         hub.emit("config");
       }
       // A new default size needs its own base snapshot, and a new T3 version an updated one. Either may fix a failed build.
-      if (input.vmSize !== undefined || input.t3Version !== undefined) fleet.prepareBases(true);
+      if (input.vmSizes !== undefined || input.t3Version !== undefined) fleet.prepareBases(true);
       fleet.emit("changed");
       return json(this.overview().settings);
     }
@@ -684,7 +692,7 @@ export class Admin {
     if (section === "vms" && !id && method === "POST") {
       const { provider, size } = await body(request);
       if (provider !== undefined && !isProvider(provider)) throw new BadRequest("Unknown provider.");
-      if (size !== undefined && !isSize(size)) throw new BadRequest("Pick small, medium or large.");
+      if (size !== undefined && typeof size !== "string") throw new BadRequest("Pick a size.");
       const vm = await fleet.create({ provider, size });
       void fleet.ensure(vm.id).catch(() => {});
       return json({ id: vm.id });
@@ -838,7 +846,7 @@ export class Admin {
           providerLabel: providers[vm.provider].label,
           sandboxId: vm.sandboxId,
           size: vm.size,
-          sizeLabel: vm.machine ?? providers[vm.provider].sizes[vm.size],
+          sizeLabel: vm.machine ?? sizeOf(vm.provider, vm.size).label,
           existingMachine: providers[vm.provider].existingMachines === true,
           state: vm.state === "ready" && openCodeWorking ? "busy" : vm.state,
           error: vm.error,
@@ -899,7 +907,7 @@ export class Admin {
       env: Object.keys(envVars(secrets)),
       settings: {
         machineName: settings.get("machineName"),
-        vmSize: settings.get("vmSize"),
+        vmSizes: settings.get("vmSizes"),
         idleMinutes: settings.get("idleMinutes"),
         t3Version: settings.get("t3Version"),
         agentFeedback: settings.get("agentFeedback"),

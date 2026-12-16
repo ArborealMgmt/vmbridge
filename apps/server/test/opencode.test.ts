@@ -85,7 +85,7 @@ const preview = (port: number) => ({ url: `http://127.0.0.1:${port}/?preview_tok
 function setup({ awake = true, wakeMs = 0, wakeWaitMs = 1_000, port = vm.port, startMs = 0, domain = "" } = {}) {
   const db = openDatabase(":memory:");
   const store = new Store(db, testEncryption);
-  store.insertVm({ id: "vm1", provider: "kubi", name: "vm1", size: "medium", state: awake ? "ready" : "sleeping", createdAt: 0 });
+  store.insertVm({ id: "vm1", provider: "kubi", name: "vm1", size: "4x8", state: awake ? "ready" : "sleeping", createdAt: 0 });
   for (const id of ["p1", "p2"]) store.insertProject({ id, url: `https://github.com/acme/${id}.git`, branch: null, title: id, createdAt: 0 });
   store.addProjectVm("p1", "vm1");
   store.setOpenCodePassword("p1", projectPassword);
@@ -774,7 +774,7 @@ describe("OpenCode gateway", () => {
   test("a wake needs the project's password, a POST, and a worktree on one of the project's VMs", async () => {
     const { gateway, calls, store } = setup({ awake: false });
     store.setCheckout("p1", "vm1", "/workspace/app");
-    store.insertVm({ id: "vm2", provider: "kubi", name: "vm2", size: "medium", state: "sleeping", createdAt: 0 });
+    store.insertVm({ id: "vm2", provider: "kubi", name: "vm2", size: "4x8", state: "sleeping", createdAt: 0 });
     const wake = async (path: string, init: RequestInit = { method: "POST", headers: { authorization: basic(projectPassword) } }) =>
       (await send(gateway, path, init)).status;
     expect(await wake("/opencode/p1/w/vm1/ab12cd34/vmbridge/wake", { method: "POST", headers: { authorization: basic("other-pass") } })).toBe(401);

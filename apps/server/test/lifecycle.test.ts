@@ -737,8 +737,8 @@ describe("VMs VM Bridge lost track of", () => {
     const ours = settings.get("bridgeId").slice(0, 12);
     const kept = await fleet.create();
     // Created before VM Bridge stopped: the row never got its sandbox.
-    store.insertVm({ id: "aaaaaaaaaaaa", provider: "boxd", name: "vm-aaaaaa", size: "medium", state: "provisioning", createdAt: 0 });
-    store.saveBase("boxd", "medium", { builder: "sb-builder" });
+    store.insertVm({ id: "aaaaaaaaaaaa", provider: "boxd", name: "vm-aaaaaa", size: "2x8", state: "provisioning", createdAt: 0 });
+    store.saveBase("boxd", "2x8", { builder: "sb-builder" });
     driver.list = async () => [
       sandbox("sb1", kept.id, ours),
       sandbox("sb-stuck", "aaaaaaaaaaaa", ours),
@@ -1182,7 +1182,7 @@ describe("placing new threads", () => {
   test("a full VM gets a second one like it, which holds the same project under the same ID", async () => {
     const { primary, turns, store, settings, placeThread } = await placed();
     // A rule changed since the primary was made: the new VM still matches the primary.
-    settings.set("repoRules", [{ repo: "acme/app", provider: null, size: "large" }]);
+    settings.set("repoRules", [{ repo: "acme/app", provider: null, size: "4x16" }]);
     turns.set(primary, 4);
     const second = await placeThread();
     expect(second.notice).toBeNull();
@@ -1212,7 +1212,7 @@ describe("placing new threads", () => {
     const definition = providers.boxd;
     definition.existingMachines = true;
     try {
-      settings.set("vmSize", store.vm(primary)!.size === "large" ? "small" : "large");
+      settings.set("vmSizes", { boxd: store.vm(primary)!.size === "4x16" ? "1x4" : "4x16" });
       await fleet.sleep(primary);
       await Bun.sleep(2);
       store.insertProject({ id: "p2", url: "https://github.com/acme/web.git", branch: null, title: "web", createdAt: 0 });

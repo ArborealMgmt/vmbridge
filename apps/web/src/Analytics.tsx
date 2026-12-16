@@ -139,7 +139,7 @@ function Report({ report, label }: { report: AnalyticsReport; label: (id: Provid
                   <span className="flex min-w-0 items-center gap-2">
                     <ProviderLogo id={size.provider} className="size-5" />
                     <span className="truncate">
-                      {label(size.provider)} <span className="text-muted-foreground capitalize">{size.size}</span>
+                      {label(size.provider)} <span className="text-muted-foreground">{size.label}</span>
                     </span>
                   </span>,
                   String(size.vms),
