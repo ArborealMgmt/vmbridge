@@ -38,11 +38,16 @@ function moveLegacySizes() {
   INSERT INTO size_moves (provider, old, new) VALUES ${moves.join(", ")};
   ${["vms", "vm_usage", "snapshot_usage", "vm_events"].map(move).join("")}
   CREATE TABLE base_moves AS
-    SELECT b.rowid AS id, b.provider, b.snapshot, m.new,
+    SELECT b.rowid AS id, b.provider, b.snapshot, b.builder, m.new,
       ROW_NUMBER() OVER (PARTITION BY b.provider, m.new ORDER BY b.snapshot IS NULL, b.created_at DESC) AS rank
     FROM base_snapshots b JOIN size_moves m ON m.provider = b.provider AND m.old = b.size;
   INSERT OR IGNORE INTO retired_snapshots (provider, snapshot)
     SELECT provider, snapshot FROM base_moves WHERE rank > 1 AND snapshot IS NOT NULL;
+  -- A build VM a stop cut short stays on record on the row that stays, so \`reap\` deletes it.
+  UPDATE base_snapshots SET builder = (
+      SELECT o.builder FROM base_moves k JOIN base_moves o ON o.provider = k.provider AND o.new = k.new
+      WHERE k.id = base_snapshots.rowid AND o.builder IS NOT NULL ORDER BY o.rank LIMIT 1)
+    WHERE rowid IN (SELECT id FROM base_moves WHERE rank = 1);
   DELETE FROM base_snapshots WHERE rowid IN (SELECT id FROM base_moves WHERE rank > 1);
   UPDATE base_snapshots SET size = (SELECT new FROM base_moves WHERE id = base_snapshots.rowid)
     WHERE rowid IN (SELECT id FROM base_moves);

@@ -63,18 +63,24 @@ describe("Agent37 VMs", () => {
     expect(calls.length).toBe(before);
   });
 
-  test("a VM opened before a new key was saved previews with the new key", async () => {
-    fakeAgent37(() => instance("ab12cd34ef", { sandbox_sdk_id: "ab12cd34ef" }));
+  test("a VM awake when a new key is saved uses it for commands, new previews and previews already kept", async () => {
+    const calls = fakeAgent37(() => instance("ab12cd34ef", { sandbox_sdk_id: "ab12cd34ef" }));
     let saved = { apiKey: "sk_live_old" };
     const box = await providers.agent37.open({ values: saved, latest: () => saved }).connect("ab12cd34ef");
+    const kept = await box.preview(3773);
     saved = { apiKey: "sk_live_new" };
 
-    expect((await box.preview(3773)).headers).toEqual({ "X-Agent37-Key": "sk_live_new" });
+    // Only the key it sends matters here, not the fake's answer.
+    await box.run("true").catch(() => {});
+    const exec = calls.find((call) => call.url.host === "sandbox.agent37.app");
+    expect(exec?.headers.get("x-agent37-key")).toBe("sk_live_new");
+    expect(new Headers((await box.preview(3773)).headers).get("x-agent37-key")).toBe("sk_live_new");
+    expect(new Headers(kept.headers).get("x-agent37-key")).toBe("sk_live_new");
   });
 
   test("an instance ID that would move the key off agent37.app is refused", () => {
     for (const id of ["evil.com/x?", "a.b", "ab12-cd", ""]) {
-      expect(() => agent37Preview("sk_live_secret", id, 3773)).toThrow("instance ID");
+      expect(() => agent37Preview(() => "sk_live_secret", id, 3773)).toThrow("instance ID");
     }
   });
 });

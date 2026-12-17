@@ -106,6 +106,8 @@ test("the move to each provider's own sizes keeps every VM's machine, and one ba
   expect(store.base("boxd", "2x8")?.snapshot).toBe("boxd-base");
   expect(db.all("SELECT size, snapshot FROM base_snapshots WHERE provider = 'freestyle'")).toEqual([{ size: "4x8", snapshot: "newest" }]);
   expect(store.retiredSnapshots("freestyle")).toEqual(["older"]);
+  // The build VM of a merged size is still deleted on start.
+  expect(store.builders("freestyle")).toEqual([{ provider: "freestyle", size: "4x8", builder: "build-vm" }]);
   db.close();
 });
 

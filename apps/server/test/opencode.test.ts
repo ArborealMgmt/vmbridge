@@ -1376,6 +1376,31 @@ describe("OpenCode gateway", () => {
     ]);
   });
 
+  test("a kept server sends its preview's credential as it is at each request, as Agent37's follows a new key", async () => {
+    const seen: (string | undefined)[] = [];
+    let key = "old";
+    const upstream = new OpenCodeServer(
+      "vm1",
+      {
+        url: "http://127.0.0.1:1/",
+        headers: {
+          get "x-key"() {
+            return key;
+          },
+        },
+      },
+      vmPassword,
+      async (_url, headers) => {
+        seen.push(headers["x-key"]);
+        throw new Error("No real socket");
+      },
+    );
+    await upstream.socket("/api/socket").catch(() => {});
+    key = "new";
+    await upstream.socket("/api/socket").catch(() => {});
+    expect(seen).toEqual(["old", "new"]);
+  });
+
   test("a VM that does not answer gets a fixed error naming nothing of the VM", async () => {
     const closed = Bun.serve({ port: 0, hostname: "127.0.0.1", fetch: () => new Response() });
     const port = closed.port;

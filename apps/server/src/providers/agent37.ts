@@ -11,12 +11,20 @@ import { required, shape, type ProviderDefinition } from "./types.ts";
 /**
  * The port's preview URL with the workspace key in a header, which Agent37's edge removes before it forwards the
  * request, so the VM never sees it. The SDK's own preview is a signed URL that expires within a week, and VM Bridge
- * keeps a T3 connection for as long as the VM is awake.
+ * keeps a T3 connection for as long as the VM is awake. The header is a getter, so connections kept across a new key,
+ * such as T3's and OpenCode's, send the key `apiKey` returns at each request.
  */
-export function agent37Preview(apiKey: string, id: string, port: number) {
+export function agent37Preview(apiKey: () => string, id: string, port: number) {
   // The key goes wherever the URL points, so the ID must stay a single label under agent37.app.
   if (!/^[a-z0-9]{1,63}$/i.test(id)) throw new SandboxError("Agent37 returned an instance ID VM Bridge does not expect.", { code: "provider", provider: "agent37" });
-  return { url: `https://${id}-${port}.agent37.app`, headers: { "X-Agent37-Key": apiKey } };
+  return {
+    url: `https://${id}-${port}.agent37.app`,
+    headers: {
+      get "X-Agent37-Key"() {
+        return apiKey();
+      },
+    },
+  };
 }
 
 export const agent37Provider: ProviderDefinition = {
@@ -35,13 +43,18 @@ export const agent37Provider: ProviderDefinition = {
   sizes: [shape(2, 4, { diskGb: 4 }), shape(4, 8, { diskGb: 6 }), shape(4, 16, { diskGb: 12 }), shape(4, 32, { diskGb: 24 })],
   defaultSize: "4x8",
   open(config) {
-    const apiKey = required(config, "apiKey", "Agent37 API key");
-    const provider = agent37({ apiKey });
-    // A VM keeps the driver it was opened with, so after a new key is saved its previews still need the new one.
-    const latestKey = () => config.latest?.().apiKey || apiKey;
+    const opened = required(config, "apiKey", "Agent37 API key");
+    // A VM keeps the driver it was opened with, so after a new key is saved, VMs already awake need it too (as Boat
+    // does, see `boatCredentials`). The SDK reads `apiKey` at each request, so a getter gives its commands the new key.
+    const apiKey = () => config.latest?.().apiKey || opened;
+    const provider = agent37({
+      get apiKey() {
+        return apiKey();
+      },
+    });
     return sdkDriver({
       id: "agent37",
-      provider: { ...provider, previewUrl: async (id, port) => agent37Preview(latestKey(), id, port) },
+      provider: { ...provider, previewUrl: async (id, port) => agent37Preview(apiKey, id, port) },
       sleep: "pause",
       // Agent37 sleeps a VM after this long with no traffic through its URLs, in case VM Bridge is down. VM Bridge's
       // ping on the T3 socket counts as traffic, so it never fires while VM Bridge holds the VM.
