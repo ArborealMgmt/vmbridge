@@ -2,11 +2,11 @@ import { randomBytes } from "node:crypto";
 import { EventEmitter } from "node:events";
 import { SandboxError, type Preview } from "@opencoredev/sandbox-sdk";
 import type { ProviderId, ProviderSetup, VmSize, VmState } from "@vmbridge/contracts";
-import { hasScreen, providers, type Box, type Driver } from "./providers/index.ts";
+import { hasScreen, hasSize, providers, sizeOf, type Box, type Driver } from "./providers/index.ts";
 import { isNoCapacity, isTakenBack, type CreateVm, type SignIn } from "./providers/types.ts";
 import { BudgetReached } from "./budget.ts";
 import { envVars, type Settings, type Secrets } from "./settings.ts";
-import { busyNotice, choose, labelVcpus, maxVmsPerProject, overflowRetryMs, roomiest, type VmLoad } from "./placement.ts";
+import { busyNotice, choose, maxVmsPerProject, overflowRetryMs, roomiest, type VmLoad } from "./placement.ts";
 import { primaryVm, type ProjectRow, type Store, type VmRow } from "./store.ts";
 import { sleep, type OpenSocket } from "./runtime.ts";
 import type { Traffic } from "./traffic.ts";
@@ -237,7 +237,7 @@ export class Fleet extends EventEmitter<FleetEvents> {
     vmId: vm.id,
     awake: Boolean(this.backend(vm.id)),
     turns: 0,
-    vcpus: labelVcpus(providers[vm.provider].sizes[vm.size]),
+    vcpus: sizeOf(vm.provider, vm.size).vcpus,
     memory: null,
     disk: null,
   });
@@ -340,7 +340,7 @@ export class Fleet extends EventEmitter<FleetEvents> {
 
   /** The size new VMs on a provider get unless a repository rule picks another. */
   private defaultSize(provider: ProviderId): VmSize {
-    return this.settings.get("vmSize") ?? providers[provider].defaultSize;
+    return this.settings.get("vmSizes")[provider] ?? providers[provider].defaultSize;
   }
 
   /** The base snapshot new VMs on a provider start from, at the size they get by default. */
@@ -380,9 +380,10 @@ export class Fleet extends EventEmitter<FleetEvents> {
     const provider = choice.provider ?? this.available();
     if (!this.settings.get("providers").includes(provider)) throw new Error(`Add ${providers[provider].label} in Accounts first.`);
     if (this.settingUp(provider)) throw new SettingUp(provider);
+    const size = choice.size ?? this.defaultSize(provider);
+    if (!hasSize(provider, size)) throw new Error(`${providers[provider].label} has no ${size} size.`);
     const driver = this.driver(provider);
     const id = shortId();
-    const size = choice.size ?? this.defaultSize(provider);
     this.store.insertVm({ id, provider, name: `vm-${id.slice(0, 6)}`, size, state: "provisioning", createdAt: Date.now() });
     this.emit("changed");
     // Under the VM's lock, so deleting a VM that is still being created waits and then deletes it at the provider too.
@@ -392,7 +393,7 @@ export class Fleet extends EventEmitter<FleetEvents> {
       let box: Box;
       let based: boolean;
       try {
-        ({ box, based } = await this.createBox(provider, driver, { key: id, size, labels: this.labels(), ports: vmPorts, signal: choice.signal }));
+        ({ box, based } = await this.createBox(provider, driver, { key: id, size: sizeOf(provider, size), labels: this.labels(), ports: vmPorts, signal: choice.signal }));
         watch.lap(based ? "provider create from base snapshot" : "provider create");
       } catch (error) {
         this.traffic.record({ kind: "provider", operation: "create VM", vmId: id, status: "error" });
@@ -449,7 +450,7 @@ export class Fleet extends EventEmitter<FleetEvents> {
     const version = await resolveT3Version(this.settings.get("t3Version")).catch(() => null);
     signal?.throwIfAborted();
     if (!version) return { box: await driver.create(input), based: false };
-    const choice = this.bases.choose(provider, input.size, version);
+    const choice = this.bases.choose(provider, input.size.id, version);
     let rebuild = choice.rebuild;
     let created: { box: Box; based: boolean } | undefined;
     if (choice.from) {
@@ -462,7 +463,7 @@ export class Fleet extends EventEmitter<FleetEvents> {
         // errors leave a working one alone and fall back to a plain create.
         if (error instanceof SandboxError && error.code === "quota") throw error;
         if (error instanceof SandboxError && error.code === "not_found") {
-          this.bases.failed(provider, input.size, choice.from);
+          this.bases.failed(provider, input.size.id, choice.from);
           rebuild = true;
         }
       }
@@ -471,7 +472,7 @@ export class Fleet extends EventEmitter<FleetEvents> {
       signal?.throwIfAborted();
       created = { box: await driver.create(input), based: false };
     }
-    if (rebuild && !signal?.aborted) this.bases.rebuild(provider, input.size, version);
+    if (rebuild && !signal?.aborted) this.bases.rebuild(provider, input.size.id, version);
     return created;
   }
 
@@ -636,7 +637,7 @@ export class Fleet extends EventEmitter<FleetEvents> {
       }
       box = await driver.wake({
         key: vm.id,
-        size: vm.size,
+        size: sizeOf(vm.provider, vm.size),
         labels: this.labels(),
         ports: vmPorts,
         sandboxId: vm.sandboxId,
@@ -1301,7 +1302,9 @@ export class Fleet extends EventEmitter<FleetEvents> {
     // So does one naming a provider still setting up.
     const ruled = rule?.provider && this.settings.get("providers").includes(rule.provider) && !this.settingUp(rule.provider) ? rule.provider : null;
     const provider = ruled ?? this.available();
-    return { provider, size: rule?.size ?? this.defaultSize(provider) };
+    // A rule's size is for its provider, or the default provider when it names none, which can change since.
+    const size = rule?.size && hasSize(provider, rule.size) ? rule.size : this.defaultSize(provider);
+    return { provider, size };
   }
 
   /** A VM to read T3's configuration from when none is cached: any existing VM, or a new one. Concurrent callers share one. */

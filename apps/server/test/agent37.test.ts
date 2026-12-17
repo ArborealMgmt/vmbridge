@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import { agent37Preview } from "../src/providers/agent37.ts";
-import { providers } from "../src/providers/index.ts";
+import { providers, sizeOf } from "../src/providers/index.ts";
 
 interface Call {
   method: string;
@@ -39,7 +39,7 @@ describe("Agent37 VMs", () => {
       return instance("ab12cd34ef", metadata);
     });
     const driver = providers.agent37.open({ values: { apiKey: "sk_live_secret" } });
-    const box = await driver.create({ key: "vm-1", size: "medium", labels: { vmbridge: "b1" }, ports: [3773] });
+    const box = await driver.create({ key: "vm-1", size: sizeOf("agent37", "4x8"), labels: { vmbridge: "b1" }, ports: [3773] });
 
     expect(box.id).toBe("ab12cd34ef");
     const create = calls.find((call) => call.method === "POST" && call.url.pathname === "/v1/instances")!;

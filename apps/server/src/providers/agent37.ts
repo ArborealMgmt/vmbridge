@@ -1,7 +1,7 @@
 import { SandboxError } from "@opencoredev/sandbox-sdk";
 import { agent37 } from "@opencoredev/sandbox-sdk/agent37";
 import { sdkDriver } from "./sdk.ts";
-import { required, type ProviderDefinition } from "./types.ts";
+import { required, shape, type ProviderDefinition } from "./types.ts";
 
 /**
  * Agent37 (agent37.com) through the SDK's adapter. Instances are `default` type (gVisor) in the `us` region, from the
@@ -30,8 +30,10 @@ export const agent37Provider: ProviderDefinition = {
     // Agent37 says a wake rarely boots fresh instead. VM Bridge then starts T3 and OpenCode again, as after any reboot.
     keepsMemory: true,
   },
-  sizes: { small: "2 vCPU, 4 GB", medium: "4 vCPU, 8 GB", large: "4 vCPU, 16 GB" },
-  defaultSize: "medium",
+  // Every shape of the default instance type, with its default disk, which Agent37 bills running or asleep. Awake VMs
+  // share 32 GB of memory until the account's first top-up, then 40 GB.
+  sizes: [shape(2, 4, { diskGb: 4 }), shape(4, 8, { diskGb: 6 }), shape(4, 16, { diskGb: 12 }), shape(4, 32, { diskGb: 24 })],
+  defaultSize: "4x8",
   open(config) {
     const apiKey = required(config, "apiKey", "Agent37 API key");
     const provider = agent37({ apiKey });
