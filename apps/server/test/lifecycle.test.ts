@@ -737,8 +737,8 @@ describe("VMs VM Bridge lost track of", () => {
     const ours = settings.get("bridgeId").slice(0, 12);
     const kept = await fleet.create();
     // Created before VM Bridge stopped: the row never got its sandbox.
-    store.insertVm({ id: "aaaaaaaaaaaa", provider: "boxd", name: "vm-aaaaaa", size: "medium", state: "provisioning", createdAt: 0 });
-    store.saveBase("boxd", "medium", { builder: "sb-builder" });
+    store.insertVm({ id: "aaaaaaaaaaaa", provider: "boxd", name: "vm-aaaaaa", size: "2x8", state: "provisioning", createdAt: 0 });
+    store.saveBase("boxd", "2x8", { builder: "sb-builder" });
     driver.list = async () => [
       sandbox("sb1", kept.id, ours),
       sandbox("sb-stuck", "aaaaaaaaaaaa", ours),
@@ -846,6 +846,26 @@ describe("waking", () => {
     calls.length = 0;
     expect(await fleet.runningOpenCode(vm.id)).toBeNull();
     expect(calls).toEqual([]);
+  });
+
+  test("a dev server's preview is reused until the provider's key changes, then made with the new key", async () => {
+    const { fleet, store, driver } = setup();
+    const vm = await fleet.create();
+    await fleet.ensure(vm.id);
+    store.updateVm(vm.id, { opencodePassword: "pw" });
+    let made = 0;
+    // Saving a new key opens a new driver, as `Fleet.driver` does.
+    const keyed = (key: string) => ({ ...driver, preview: async () => (made++, { url: "https://relay.test", headers: { key } }) }) as unknown as Driver;
+    const old = keyed("old");
+    fleet.driver = () => old;
+    await fleet.portPreview(vm.id, 3000);
+    expect((await fleet.portPreview(vm.id, 3000))?.headers?.key).toBe("old");
+    expect(made).toBe(1);
+
+    const replaced = keyed("new");
+    fleet.driver = () => replaced;
+    expect((await fleet.portPreview(vm.id, 3000))?.headers?.key).toBe("new");
+    expect(made).toBe(2);
   });
 
   test("waking a paused VM takes one command in it, and using a connected VM takes none", async () => {
@@ -1182,7 +1202,7 @@ describe("placing new threads", () => {
   test("a full VM gets a second one like it, which holds the same project under the same ID", async () => {
     const { primary, turns, store, settings, placeThread } = await placed();
     // A rule changed since the primary was made: the new VM still matches the primary.
-    settings.set("repoRules", [{ repo: "acme/app", provider: null, size: "large" }]);
+    settings.set("repoRules", [{ repo: "acme/app", provider: null, size: "4x16" }]);
     turns.set(primary, 4);
     const second = await placeThread();
     expect(second.notice).toBeNull();
@@ -1212,7 +1232,7 @@ describe("placing new threads", () => {
     const definition = providers.boxd;
     definition.existingMachines = true;
     try {
-      settings.set("vmSize", store.vm(primary)!.size === "large" ? "small" : "large");
+      settings.set("vmSizes", { boxd: store.vm(primary)!.size === "4x16" ? "1x4" : "4x16" });
       await fleet.sleep(primary);
       await Bun.sleep(2);
       store.insertProject({ id: "p2", url: "https://github.com/acme/web.git", branch: null, title: "web", createdAt: 0 });
