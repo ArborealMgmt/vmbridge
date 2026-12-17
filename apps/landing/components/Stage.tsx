@@ -30,7 +30,7 @@ export const steps: Step[] = [
     links: [false, false],
     paired: false,
     vm: "pick",
-    log: (p) => [`Provider ${p.name} connected`, `Size: ${p.sizes[1]}`, "Sleep after 5 idle minutes"],
+    log: (p) => [`Provider ${p.name} connected`, `Size: ${p.defaultSize}`, "Sleep after 5 idle minutes"],
   },
   {
     title: "Pair T3 Code",
