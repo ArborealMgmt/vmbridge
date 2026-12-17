@@ -37,9 +37,11 @@ export const agent37Provider: ProviderDefinition = {
   open(config) {
     const apiKey = required(config, "apiKey", "Agent37 API key");
     const provider = agent37({ apiKey });
+    // A VM keeps the driver it was opened with, so after a new key is saved its previews still need the new one.
+    const latestKey = () => config.latest?.().apiKey || apiKey;
     return sdkDriver({
       id: "agent37",
-      provider: { ...provider, previewUrl: async (id, port) => agent37Preview(apiKey, id, port) },
+      provider: { ...provider, previewUrl: async (id, port) => agent37Preview(latestKey(), id, port) },
       sleep: "pause",
       // Agent37 sleeps a VM after this long with no traffic through its URLs, in case VM Bridge is down. VM Bridge's
       // ping on the T3 socket counts as traffic, so it never fires while VM Bridge holds the VM.

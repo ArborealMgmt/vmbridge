@@ -848,6 +848,26 @@ describe("waking", () => {
     expect(calls).toEqual([]);
   });
 
+  test("a dev server's preview is reused until the provider's key changes, then made with the new key", async () => {
+    const { fleet, store, driver } = setup();
+    const vm = await fleet.create();
+    await fleet.ensure(vm.id);
+    store.updateVm(vm.id, { opencodePassword: "pw" });
+    let made = 0;
+    // Saving a new key opens a new driver, as `Fleet.driver` does.
+    const keyed = (key: string) => ({ ...driver, preview: async () => (made++, { url: "https://relay.test", headers: { key } }) }) as unknown as Driver;
+    const old = keyed("old");
+    fleet.driver = () => old;
+    await fleet.portPreview(vm.id, 3000);
+    expect((await fleet.portPreview(vm.id, 3000))?.headers?.key).toBe("old");
+    expect(made).toBe(1);
+
+    const replaced = keyed("new");
+    fleet.driver = () => replaced;
+    expect((await fleet.portPreview(vm.id, 3000))?.headers?.key).toBe("new");
+    expect(made).toBe(2);
+  });
+
   test("waking a paused VM takes one command in it, and using a connected VM takes none", async () => {
     const { fleet, calls } = setup();
     const vm = await fleet.create();

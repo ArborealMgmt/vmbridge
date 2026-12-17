@@ -189,8 +189,8 @@ export class Fleet extends EventEmitter<FleetEvents> {
   private readonly openCodePreviews = new WeakMap<Box, Promise<Preview>>();
   /** When each OpenCode worktree's base branch was last fetched, by `<vmId>/<name>`. */
   private readonly baseFetchedAt = new Map<string, number>();
-  /** Previews of the relay to dev servers' ports (see `portPreview`), by the machine they were made on. */
-  private readonly relayPreviews = new WeakMap<Box, Promise<Preview>>();
+  /** Previews of the relay to dev servers' ports (see `portPreview`), by the machine they were made on, with the driver that made them. */
+  private readonly relayPreviews = new WeakMap<Box, { driver: Driver; preview: Promise<Preview> }>();
   /** Connections `runningOpenCode` made to read OpenCode, for the machine they were made on. */
   private readonly openCodeReaders = new WeakMap<Box, Promise<OpenCodeServer>>();
   private readonly placing = new Map<string, Promise<string>>();
@@ -1745,23 +1745,27 @@ printf '%s' "$base"`,
     const vm = this.store.vm(vmId);
     const box = this.machineReady(vmId) ? this.boxes.get(vmId) : undefined;
     if (!vm?.opencodePassword || !box) return null;
+    const driver = this.driver(vm.provider);
     const kept = this.relayPreviews.get(box);
-    let preview = kept ? await kept.catch(() => null) : null;
+    // A preview made before the provider's key changed may carry a key the provider no longer accepts.
+    let preview = kept?.driver === driver ? await kept.preview.catch(() => null) : null;
     if (!preview || (preview.expiresAt !== undefined && preview.expiresAt - Date.now() < 60_000)) {
       // Another request may have started a new one while this waited.
       let making = this.relayPreviews.get(box);
-      if (!making || making === kept) {
-        const driver = this.driver(vm.provider);
-        making = runProgram(box, devRelayProgram, "Relaying dev servers", 15_000).then(() =>
-          driver.preview ? driver.preview(box, devRelayPort) : box.preview(devRelayPort),
-        );
-        const made = making;
+      if (!making || making === kept || making.driver !== driver) {
+        const made = {
+          driver,
+          preview: runProgram(box, devRelayProgram, "Relaying dev servers", 15_000).then(() =>
+            driver.preview ? driver.preview(box, devRelayPort) : box.preview(devRelayPort),
+          ),
+        };
         this.relayPreviews.set(box, made);
-        made.catch(() => {
+        made.preview.catch(() => {
           if (this.relayPreviews.get(box) === made) this.relayPreviews.delete(box);
         });
+        making = made;
       }
-      preview = await making;
+      preview = await making.preview;
     }
     return { ...preview, headers: { ...preview.headers, [devRelayHeaders.port]: String(port), [devRelayHeaders.password]: vm.opencodePassword } };
   }
