@@ -376,8 +376,8 @@ bun run compile        # dist/vmbridge
                     <ProviderLogo provider={p} className="size-9 rounded-md ring-white/10" />
                     <div className="min-w-0 text-sm">
                       <div className="font-medium text-foreground">{p.name}</div>
-                      <div>{[...new Set(p.sizes)].join(" · ")}</div>
-                      <div className="text-faint">Default size: {p.sizes[p.defaultSize === "small" ? 0 : 1]}</div>
+                      <div>{p.sizes.join(" · ")}</div>
+                      <div className="text-faint">Default size: {p.defaultSize}</div>
                       <div className="text-faint">Reached through: {p.reach}</div>
                     </div>
                   </div>
@@ -420,7 +420,7 @@ bun run compile        # dist/vmbridge
                     API key in a header that Agent37 removes before the request reaches the VM.
                   </>,
                   <>
-                    <strong>Freestyle</strong>, <strong>Superserve</strong> and <strong>Kubi</strong> have one machine size, so small, medium and large are the same VM.
+                    <strong>Superserve</strong> and <strong>Kubi</strong> have one machine size. Some sizes need a paid plan: 8 and 16 vCPU on <strong>Boat</strong>, anything above 4 vCPU, 8 GB on <strong>Freestyle</strong>, and any size but 4 vCPU, 8 GB on <strong>Instabox</strong>. The provider refuses a size the plan does not allow.
                   </>,
                 ]}
               />

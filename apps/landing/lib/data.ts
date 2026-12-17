@@ -11,10 +11,10 @@ export interface Provider {
   color: string;
   sleep: string;
   wake: string;
-  /** Small, medium and large, as the dashboard offers them. */
-  sizes: [string, string, string];
-  /** Used for new VMs unless Settings picks a size. From each driver in apps/server/src/providers. */
-  defaultSize: "small" | "medium";
+  /** Every size the dashboard offers, smallest first. From each driver's `sizes` in apps/server/src/providers. */
+  sizes: string[];
+  /** Used for new VMs unless Settings picks another. One of `sizes`. */
+  defaultSize: string;
   reach: string;
   safetyNet: string;
   /** Measured on fresh VMs in live runs. Missing when not measured yet. */
@@ -31,8 +31,8 @@ export const providers: Provider[] = [
     color: "#f4f4f5",
     sleep: "Pause, memory kept",
     wake: "Resume",
-    sizes: ["1 vCPU, 4 GB", "2 vCPU, 8 GB", "4 vCPU, 16 GB"],
-    defaultSize: "medium",
+    sizes: ["1 vCPU, 4 GB", "2 vCPU, 8 GB", "4 vCPU, 16 GB", "8 vCPU, 32 GB"],
+    defaultSize: "2 vCPU, 8 GB",
     reach: "Public proxy",
     safetyNet: "Suspends after 60 min idle",
     measured: { ready: "22 to 24 s", wakeSeconds: [6, 11], browseMs: 160 },
@@ -46,8 +46,8 @@ export const providers: Provider[] = [
     color: "#38bdf8",
     sleep: "Pause, memory kept",
     wake: "Resume",
-    sizes: ["2 vCPU, 4 GB", "4 vCPU, 8 GB", "8 vCPU, 16 GB"],
-    defaultSize: "medium",
+    sizes: ["2 vCPU, 4 GB", "4 vCPU, 8 GB", "8 vCPU, 16 GB", "16 vCPU, 32 GB", "32 vCPU, 64 GB"],
+    defaultSize: "4 vCPU, 8 GB",
     reach: "Published port",
     safetyNet: "Suspends after 30 min idle",
     measured: { ready: "22 s", wakeSeconds: [10.5, 10.5], browseMs: 229 },
@@ -62,7 +62,7 @@ export const providers: Provider[] = [
     sleep: "Stop, files kept",
     wake: "Start",
     sizes: ["1 vCPU, 1 GB", "2 vCPU, 4 GB", "4 vCPU, 8 GB"],
-    defaultSize: "medium",
+    defaultSize: "2 vCPU, 4 GB",
     reach: "Private preview with a token header",
     safetyNet: "Stops after 60 min without traffic",
     measured: { ready: "16 to 19 s", wakeSeconds: [10, 11], browseMs: 156 },
@@ -76,8 +76,8 @@ export const providers: Provider[] = [
     color: "#5b7cfa",
     sleep: "Stop, disk kept",
     wake: "Resume",
-    sizes: ["2 vCPU, 4 GB", "4 vCPU, 8 GB", "8 vCPU, 16 GB"],
-    defaultSize: "small",
+    sizes: ["2 vCPU, 4 GB", "4 vCPU, 8 GB", "8 vCPU, 16 GB", "16 vCPU, 32 GB"],
+    defaultSize: "2 vCPU, 4 GB",
     reach: "Preview host with a cookie",
     safetyNet: "Stops 12 h after start",
   },
@@ -90,8 +90,8 @@ export const providers: Provider[] = [
     color: "#a78bfa",
     sleep: "Checkpoint, then remove",
     wake: "New VM from the checkpoint",
-    sizes: ["1 vCPU, 2 GB", "2 vCPU, 4 GB", "4 vCPU, 8 GB"],
-    defaultSize: "medium",
+    sizes: ["1 vCPU, 2 GB", "2 vCPU, 4 GB", "4 vCPU, 8 GB", "8 vCPU, 8 GB", "8 vCPU, 16 GB", "24 vCPU, 24 GB"],
+    defaultSize: "2 vCPU, 4 GB",
     reach: "Public domain",
     safetyNet: "None",
     measured: { ready: "57 s", wakeSeconds: [45, 45], browseMs: 211 },
@@ -105,8 +105,8 @@ export const providers: Provider[] = [
     color: "#ff8800",
     sleep: "Pause, memory kept",
     wake: "Resume",
-    sizes: ["2 vCPU, 2 GB", "4 vCPU, 4 GB", "8 vCPU, 8 GB"],
-    defaultSize: "medium",
+    sizes: ["2 vCPU, 2 GB", "2 vCPU, 4 GB", "4 vCPU, 4 GB", "4 vCPU, 8 GB", "8 vCPU, 8 GB"],
+    defaultSize: "4 vCPU, 4 GB",
     reach: "Public URL",
     safetyNet: "Pauses 60 min after start, pushed back while agents work",
     measured: { ready: "95 s", wakeSeconds: [16, 16], browseMs: 278 },
@@ -120,8 +120,8 @@ export const providers: Provider[] = [
     color: "#f472b6",
     sleep: "Pause, memory kept",
     wake: "Resume",
-    sizes: ["4 vCPU, 8 GB", "4 vCPU, 8 GB", "4 vCPU, 8 GB"],
-    defaultSize: "medium",
+    sizes: ["2 vCPU, 4 GB", "4 vCPU, 8 GB", "8 vCPU, 16 GB", "16 vCPU, 32 GB", "32 vCPU, 64 GB"],
+    defaultSize: "4 vCPU, 8 GB",
     reach: "Public domain",
     safetyNet: "Pauses after 60 min without traffic",
     measured: { ready: "60 to 61 s", wakeSeconds: [8, 8], browseMs: 218 },
@@ -135,8 +135,8 @@ export const providers: Provider[] = [
     color: "#b2fab4",
     sleep: "Pause, memory kept",
     wake: "Resume",
-    sizes: ["2 vCPU, 4 GB", "2 vCPU, 4 GB", "2 vCPU, 4 GB"],
-    defaultSize: "medium",
+    sizes: ["2 vCPU, 4 GB"],
+    defaultSize: "2 vCPU, 4 GB",
     reach: "Private preview with a token header",
     safetyNet: "Pauses after 12 h awake",
     measured: { ready: "55 s", wakeSeconds: [16, 16], browseMs: 320 },
@@ -150,8 +150,8 @@ export const providers: Provider[] = [
     color: "#4ca464",
     sleep: "Stop, disk kept",
     wake: "Start (a reboot)",
-    sizes: ["4 vCPU, 8 GB", "4 vCPU, 8 GB", "4 vCPU, 8 GB"],
-    defaultSize: "medium",
+    sizes: ["4 vCPU, 8 GB"],
+    defaultSize: "4 vCPU, 8 GB",
     reach: "Private port with a token header",
     safetyNet: "None",
   },
@@ -164,8 +164,8 @@ export const providers: Provider[] = [
     color: "#315fff",
     sleep: "Stop, disk kept",
     wake: "Start (a reboot)",
-    sizes: ["1 GPU, 4+ vCPU, 8+ GB", "1 GPU, 8+ vCPU, 16+ GB", "1 GPU, 16+ vCPU, 32+ GB"],
-    defaultSize: "small",
+    sizes: ["1 GPU, 4+ vCPU, 8+ GB", "1 GPU, 8+ vCPU, 16+ GB", "1 GPU, 16+ vCPU, 32+ GB", "1 GPU, 32+ vCPU, 64+ GB", "1 GPU, 64+ vCPU, 128+ GB"],
+    defaultSize: "1 GPU, 4+ vCPU, 8+ GB",
     reach: "SSH tunnel",
     safetyNet: "None",
   },
@@ -178,8 +178,8 @@ export const providers: Provider[] = [
     color: "#c047d1",
     sleep: "Pause, memory kept",
     wake: "Resume",
-    sizes: ["2 vCPU, 4 GB", "4 vCPU, 8 GB", "4 vCPU, 16 GB"],
-    defaultSize: "medium",
+    sizes: ["2 vCPU, 4 GB", "4 vCPU, 8 GB", "4 vCPU, 16 GB", "4 vCPU, 32 GB"],
+    defaultSize: "4 vCPU, 8 GB",
     reach: "Private preview with a key header",
     safetyNet: "Sleeps after 60 min without traffic",
     measured: { ready: "13 s", wakeSeconds: [6, 6], browseMs: 281 },
