@@ -10,7 +10,8 @@ before adding dedicated placement or a new driver.
 
 1. Configure a loopback-only VM Bridge with its own `VMBRIDGE_HOME`, dashboard
    key, and database. Connect a dedicated Railway environment with no shared
-   services or production credentials. Use the default public scratch repository
+   services or production credentials. In the Railway provider settings, choose
+   **Project token** as the token type and enter the pilot environment ID. Use the default public scratch repository
    in `scripts/live.ts`. Start with the provider-only run, then enable `--agent`
    once the pilot Codex credential is configured. The live script creates and
    deletes provider objects, so use a disposable environment.

@@ -202,6 +202,16 @@ const railwayProvider: ProviderDefinition = {
   fields: [
     { key: "token", label: "API token", kind: "secret", required: true },
     {
+      key: "authType",
+      label: "Token type",
+      kind: "select",
+      required: false,
+      options: [
+        { value: "bearer", label: "Account or workspace token" },
+        { value: "project-token", label: "Project token" },
+      ],
+    },
+    {
       key: "environmentId",
       label: "Environment ID",
       kind: "text",
@@ -223,7 +233,8 @@ const railwayProvider: ProviderDefinition = {
     const auth = {
       token: required(config, "token", "Railway API token"),
       environmentId: required(config, "environmentId", "Railway environment ID"),
-    };
+      authType: config.values.authType === "project-token" ? "project-token" : "bearer",
+    } as const;
     return sdkDriver({
       id: "railway",
       provider: railway(auth),
