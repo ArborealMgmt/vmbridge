@@ -92,6 +92,103 @@ The separate Railway test environment has a reusable base checkpoint. Move the
 configuration through the secret store. There is no need to copy the original
 bridge database, encryption key, CLI login, or dashboard password.
 
+### Second Railway session: T3 startup, credentials and resume
+
+On 2026-12-18 a fresh loopback bridge on a developer VM continued the pilot. The
+project token resolved to project `vmbridge-resume-pilot`, environment `pilot`,
+which has no services. Railway ran at `1x2` with T3 0.1.16 pinned. The base built
+in 86 seconds. The first provider-only run reproduced the baseline shape. The
+wake took 23.1 s, of which Railway took 5.4 s, preparation 3.0 s, T3 13.4 s, and
+the socket and config 0.9 s. The checkout survived on the replacement sandbox.
+
+**Where T3 startup goes.** The `start T3` lap is now split into sub-laps. On a
+restore, the SDK's process launch takes about 2.1 s, which is four or five Railway
+exec round trips of about 450 ms each. T3 then takes 6 to 12 s to answer on
+loopback, and the preview follows 0.4 to 0.8 s later. The default path adds about
+2.6 s for a descriptor probe exec and a fingerprint read. Session-token creation
+(4.6 s) happens only on a VM's first start. T3 is slow because a restored Railway
+disk loads lazily. T3 boots in 2.1 s on a warm disk. A cold `node` through Railway's
+mise shim takes 1.9 s against 0.06 s warm.
+
+**Guest-local readiness.** `VMBRIDGE_T3_READY=guest`, or a `t3-readiness` file in
+`VMBRIDGE_HOME`, waits for T3 inside the guest. It uses one bash exec over
+`/dev/tcp` that returns the descriptor and the sign-in fingerprint, then a direct
+HTTP wait on the preview. `prepareVm` probes with bash instead of Node. `split`
+times the default path's steps one after another. Three variants were measured
+and dropped. A Node poller in the guest slowed T3's start by about 3 s on one
+vCPU. Prefetching T3's, Node's and mise's binaries competed with the boot. Starting
+T3's runtime directly instead of its npm launcher did not reach HTTP readiness
+sooner. Through the public preview, only the descriptor answers without a
+token. The RPC, socket ticket and `/ws` routes return 401.
+
+Forty-six interleaved restores ran on a fresh VM, with 20 in each mode and 6 split.
+All completed, each on a new sandbox ID with the checkout intact.
+
+| p50 / p95 | Default (`preview`) | `guest` |
+|---|---:|---:|
+| Request to ready | 33.7 / 42.2 s | 33.1 / 38.3 s |
+| Railway restore | 16.6 / 21.6 s | 17.4 / 20.1 s |
+| Bridge-controlled (total minus restore) | 17.4 / 21.2 s | 16.8 / 18.9 s |
+| Preparation | 3.4 / 5.0 s | 1.7 / 1.8 s |
+| T3 start | 12.5 / 15.0 s | 11.8 / 14.6 s |
+| Socket and config | 1.5 / 2.3 s | 2.7 / 3.4 s |
+
+Guest-local readiness shortens the bridge's part by 0.6 s at p50 and 2.3 s at p95.
+Part of the gain moves to the socket and config step, because T3 is still
+finishing its start. The 15-second target is not met, and Railway alone exceeds
+it. Its restore rose during the day, from 5.4 to 8.1 s in the morning to 15 to
+25 s later. A brand-new VM's first restore took 12.2 s at the same hour, so the
+rise follows provider load, not checkpoint depth. The bridge's own share is also
+above 15 s at p95. Meeting the target needs a provider that keeps memory or
+restores faster, which step 3 of the first experiment calls for. Launching T3
+inside the preparation exec, which saves about 2 s, would also help.
+
+One restore failed with Railway's "request may or may not have happened". No
+sandbox was left behind, and a retry restored the same checkpoint. A sleep
+requested just after a bridge restart, followed by a quick wake, left a
+checkpoint the bridge no longer tracked. It was deleted by hand.
+
+**Credentials and checkpoints.** A Railway checkpoint keeps the whole disk,
+including `/workspace` and `/tmp`. With dummy markers and no scrub, the
+checkpoint held the env file, `git-credentials` and Codex's `auth.json`. It also
+held a Codex shell snapshot under `CODEX_HOME/shell_snapshots`, which records every
+exported variable when a session starts. Before a checkpoint, the bridge now
+adopts any refreshed Codex sign-in. It then removes those files, Codex's and
+Claude Code's shell snapshots, and staged programs, and flushes. A failed
+checkpoint puts the sign-ins back, and a wake rewrites them before T3 starts.
+`VMBRIDGE_CHECKPOINT_SCRUB=0` turns this off for comparison. With the scrub on,
+none of six dummy markers remained. After real Codex turns through the dev proxy,
+the checkpoint contained neither the proxy key nor any marker. The search covered
+`/workspace`, `/projects`, `/tmp`, `/root`, `/home`, `/etc`, `/var`, `/opt` and
+`/srv`. The scrub covers known paths only. Secrets an agent writes into the
+workspace or a transcript still need the allowlisted capture in Phase 2.
+
+**Same thread and Codex session on a replacement sandbox.** Codex reached the dev
+proxy through a model provider in `CODEX_HOME/config.toml`. The provider reads the
+key from a dashboard variable through `env_http_headers`, so the file holds no
+secret. VM Bridge does not manage that file yet. In turn 1, Codex appended a line
+to the tracked `README`, created an untracked `pilot-notes.txt`, and was given a
+codeword. The VM then slept, and a follow-up sent while it was asleep woke a new
+sandbox.
+
+| Check | Result |
+|---|---|
+| Sandbox | `e4c44968…` replaced by `0ab7f507…` |
+| HEAD, branch, `git status`, diff hash | Identical (` M README`, `?? pilot-notes.txt`) |
+| File hashes of `README` and `pilot-notes.txt` | Identical |
+| Native Codex thread | `01a287c3…` for both turns. Its rollout file grew from 112,153 to 129,491 bytes, and no new rollout started. |
+| Turn 2 reply | Recalled the codeword and read both edits from disk |
+
+VM Bridge acknowledged the follow-up in 15 ms. T3 took it after 45.4 s, its first
+event came at 45.9 s, and the turn completed at 59.9 s. Railway's restore was
+24.7 s of the 41.5 s wake. Turn 1 completed in 19.0 s.
+
+The branch passes type checking and all 87 test files, with 987 tests. Two new
+lifecycle tests cover the scrub, and they fail with it off. One OpenCode test
+leaves its development relay running, which holds a piped `bun test` open.
+After this session, the pilot environment has no sandboxes. It keeps this
+bridge's base checkpoint and the earlier one.
+
 ## Goal and scope
 
 A developer starts a background thread in T3 and can close the client after the prompt is accepted. The thread gets its own Modal sandbox. Once a turn reaches a safe idle boundary, VM Bridge saves the workspace and releases the sandbox. Reopening the thread shows its history. A follow-up starts a new sandbox and continues the same task, including uncommitted edits.

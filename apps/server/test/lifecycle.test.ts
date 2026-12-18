@@ -162,6 +162,9 @@ function setup(skillRoots?: string[]) {
     }
     Object.assign(files, programFiles(program));
     for (const [, paths] of program.matchAll(/^rm -f (.+)$/gm)) for (const path of paths!.split(" ")) delete files[path];
+    for (const [, dirs] of program.matchAll(/^rm -rf (.+)$/gm)) {
+      for (const dir of dirs!.split(" ")) for (const path of Object.keys(files)) if (path.startsWith(`${dir}/`)) delete files[path];
+    }
     const incoming = Object.entries(files).find(([path]) => path.startsWith("/workspace/.vmbridge/codex/auth.json.incoming-"));
     if (incoming) {
       files["/workspace/.vmbridge/codex/auth.json"] = incoming[1];
@@ -1145,6 +1148,54 @@ describe("checkpoints", () => {
     await fleet.sleep(vm.id);
     await fleet.destroy(vm.id);
     expect(events).toEqual(["create", "wake", "sleep", "destroy sb1", "delete checkpoint cp1"]);
+  });
+
+  /** A VM on Railway, which sleeps as a checkpoint of the whole disk, with a dashboard variable as a sign-in marker. */
+  async function railwayVm() {
+    const context = setup();
+    context.settings.set("providers", ["railway"]);
+    context.settings.set("defaultProvider", "railway");
+    saveEnvVars(context.secrets, { PILOT_PROXY_KEY: "dummy-marker-1234" });
+    const vm = await context.fleet.create();
+    await context.fleet.ensure(vm.id);
+    expect(context.store.vm(vm.id)?.provider).toBe("railway");
+    expect(context.files[envPath]).toContain("dummy-marker-1234");
+    return { ...context, vm };
+  }
+
+  test("a checkpoint holds no sign-ins, and waking writes them back before T3 starts", async () => {
+    const { fleet, driver, box, events, files, server, vm } = await railwayVm();
+    files["/workspace/.vmbridge/git-credentials"] = "https://user:github_pat_marker@github.com\n";
+    files["/workspace/.vmbridge/codex/auth.json"] = '{"tokens":{"access_token":"codex-marker"}}';
+    // Codex saves the shell environment it starts with, the dashboard's variables included.
+    files["/workspace/.vmbridge/codex/shell_snapshots/thread.1.sh"] = "export PILOT_PROXY_KEY=dummy-marker-1234\n";
+    let atCheckpoint: Record<string, string> = {};
+    driver.sleep = async () => {
+      atCheckpoint = { ...files };
+      events.push("sleep");
+      return { checkpoint: "cp1" };
+    };
+    await fleet.sleep(vm.id);
+    const leaked = Object.entries(atCheckpoint).filter(([, text]) => /dummy-marker|github_pat_marker|codex-marker/.test(text));
+    expect(leaked).toEqual([]);
+    // As a restore does: the disk comes back as the checkpoint had it, with no T3 running.
+    for (const path of Object.keys(files)) delete files[path];
+    Object.assign(files, atCheckpoint);
+    server.running = false;
+    driver.wake = async () => (events.push("wake"), { ...box, id: "sb2" });
+    await fleet.ensure(vm.id);
+    expect(files[envPath]).toContain("dummy-marker-1234");
+    expect(server.env).toContain("dummy-marker-1234");
+  });
+
+  test("a checkpoint that fails gives the sandbox its sign-ins back", async () => {
+    const { fleet, driver, files, vm } = await railwayVm();
+    driver.sleep = async () => {
+      expect(files[envPath]).toBeUndefined();
+      throw new Error("Railway is down.");
+    };
+    await expect(fleet.sleep(vm.id)).rejects.toThrow("Railway is down.");
+    expect(files[envPath]).toContain("dummy-marker-1234");
   });
 
   test("a VM a failed wake put back to sleep as a checkpoint is not slept again", async () => {

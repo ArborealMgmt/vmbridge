@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import { readFileSync } from "node:fs";
 import type { AgentSecrets } from "../agent-auth/profiles.ts";
 import type { Encryption } from "../encryption.ts";
 import type { Box } from "../providers/index.ts";
@@ -493,7 +494,16 @@ export interface PreparedVm {
  * VM's stamp says it already did for this T3 version, and reports what the connect needs next (see `PreparedVm`).
  * `fingerprint` is the credentials' `credentialsFingerprint`, which T3 records when it starts with them.
  */
-export async function prepareVm(box: Box, t3Version: string, credentials: VmCredentials, fingerprint: string, signal?: AbortSignal): Promise<PreparedVm> {
+export async function prepareVm(
+  box: Box,
+  t3Version: string,
+  credentials: VmCredentials,
+  fingerprint: string,
+  signal?: AbortSignal,
+  readiness: T3Readiness = "preview",
+): Promise<PreparedVm> {
+  // `guest` probes with bash: after a restore T3 cannot be running yet, and a cold Node start costs about 2 s there.
+  const bashProbe = readiness === "guest";
   const { files, removed } = signIns(credentials, fingerprint);
   const stamp = setupStamp(t3Version);
   // A new name each time, as for `put`.
@@ -526,7 +536,8 @@ export async function prepareVm(box: Box, t3Version: string, credentials: VmCred
   }
   lines.push(
     `[ ! -f ${root}/skills.json ] || echo "skills $(base64 < ${root}/skills.json | tr -d '\\n')"`,
-    `if answer="$(node -e ${quote(probeScript)})"; then echo "t3 $(printf '%s' "$answer" | base64 | tr -d '\\n')"; fi`,
+    ...(bashProbe ? [t3GetFunction] : []),
+    `if answer="$(${bashProbe ? "t3_get" : `node -e ${quote(probeScript)}`})"; then echo "t3 $(printf '%s' "$answer" | base64 | tr -d '\\n')"; fi`,
     `[ ! -f ${startedCredentialsPath} ] || echo "started $(cat ${startedCredentialsPath})"`,
   );
   const stdout = await runProgram(box, lines.join("\n"), "VM setup", 10 * 60_000, signal);
@@ -544,6 +555,39 @@ export async function prepareVm(box: Box, t3Version: string, credentials: VmCred
     skillsManifest: decoded("skills"),
     t3: { descriptor: decoded("t3"), credentials: report.get("started") ?? null },
   };
+}
+
+/**
+ * Whether sign-ins are cleared from a VM's disk before a checkpoint (resume pilot). On by default; set
+ * VMBRIDGE_CHECKPOINT_SCRUB=0 to compare against a checkpoint that keeps them.
+ */
+export const checkpointScrub = () => {
+  try {
+    return globalThis.process?.env?.VMBRIDGE_CHECKPOINT_SCRUB !== "0";
+  } catch {
+    return true;
+  }
+};
+
+/**
+ * Removes every file VM Bridge wrote a sign-in to, so a checkpoint of the disk holds none: the env file (agent keys,
+ * GitHub token, dashboard variables), git's credential store, Codex's auth.json and any half-written copy of it, and
+ * programs staged in /tmp. Codex and Claude Code also save the shell environment they start with, every exported key
+ * included, as shell snapshots in their folders: those caches go too, and each agent makes a new one when it next
+ * starts. The running T3 server keeps its environment in memory, which a checkpoint does not keep. Waking writes the
+ * sign-ins again (`prepareVm`) before T3 starts. Then flushes, as a checkpoint is like a power cut.
+ */
+export async function scrubForCheckpoint(box: Box) {
+  await runProgram(
+    box,
+    [
+      `rm -f ${root}/env ${gitCredentialsPath} ${codexAuthPath} ${codexAuthPath}.incoming-* /tmp/.vmbridge-program-*`,
+      `rm -rf ${root}/codex/shell_snapshots ${root}/claude/shell-snapshots`,
+      "sync",
+    ].join("\n"),
+    "Clearing sign-ins before the checkpoint",
+    60_000,
+  );
 }
 
 /** The VM's Codex auth.json, which Codex rewrites when it refreshes its own tokens. */
@@ -577,7 +621,75 @@ export interface T3Server {
  * With `restart`, a server already running is restarted, so it and the agents it runs read the env file
  * again. Only safe while nothing runs on the VM. `found` is what `prepareVm` found, which saves probing again.
  */
-export async function startT3(box: Box, token: string | null, restart = false, found?: T3Status): Promise<T3Server> {
+/**
+ * How `startT3` waits for a server it launched (resume pilot, `VMBRIDGE_T3_READY`).
+ * - `preview`, the default: the SDK's readiness loop through the provider's public preview, unchanged.
+ * - `split`: the same checks one after another, each timed: launch, guest-local readiness, preview readiness.
+ * - `guest`: launch, then one exec that waits inside the guest (bash, no Node) and returns the descriptor and recorded
+ *   sign-in fingerprint, then a direct HTTP wait on the preview with no further provider execs. `prepareVm` probes
+ *   for a running T3 with bash too.
+ */
+export type T3Readiness = "preview" | "split" | "guest";
+export const t3Readiness = (): T3Readiness => {
+  // A file beside the bridge's data lets a benchmark switch modes between wakes without restarting the bridge.
+  // Anything unreadable, including a runtime with no process environment or files (Workers), means the default.
+  let mode: string | undefined;
+  try {
+    const env = globalThis.process?.env ?? {};
+    mode = env.VMBRIDGE_T3_READY;
+    if (env.VMBRIDGE_HOME) mode = readFileSync(`${env.VMBRIDGE_HOME}/t3-readiness`, "utf8").trim() || mode;
+  } catch {}
+  return mode === "split" || mode === "guest" ? mode : "preview";
+};
+
+const descriptorPath = "/.well-known/t3/environment";
+const guestMarker = "VMBRIDGE-CREDENTIALS-7f3a";
+/**
+ * Bash only: `t3_get` makes one HTTP/1.0 GET of T3's descriptor over /dev/tcp and prints the body on a 200. No Node,
+ * so a probe costs a fork rather than a Node start, which on a 1 vCPU sandbox slows T3's own start by seconds when it
+ * polls.
+ */
+export const t3GetFunction = `t3_get() { ( exec 3<>/dev/tcp/127.0.0.1/${t3Port} || exit 1
+printf 'GET ${descriptorPath} HTTP/1.0\\r\\nHost: 127.0.0.1\\r\\nConnection: close\\r\\n\\r\\n' >&3
+r="$(timeout 10 cat <&3)" || exit 1
+printf -v sep '\\r\\n\\r\\n'
+[[ $r == "HTTP/1."?" 200"* ]] || exit 1
+printf '%s' "\${r#*"$sep"}" ) 2>/dev/null; }`;
+/**
+ * Waits inside the VM for T3 to answer on loopback, then prints its descriptor, a marker, and the fingerprint
+ * start-t3.sh recorded. Exits 1 after `$1` seconds. One exec, so the wait costs no provider round trips.
+ */
+export const guestWaitProgram = `${t3GetFunction}
+end=$((SECONDS + $1))
+while :; do
+  if d="$(t3_get)" && [ -n "$d" ]; then
+    printf '%s${guestMarker}' "$d"; cat ${t3DataDir}/credentials 2>/dev/null; exit 0
+  fi
+  [ "$SECONDS" -lt "$end" ] || exit 1
+  sleep 0.05
+done`;
+
+async function waitInGuest(box: Box, timeoutMs: number) {
+  const answer = await box.run(`bash -c ${quote(guestWaitProgram)} _ ${Math.ceil(timeoutMs / 1000)}`, { timeoutMs: timeoutMs + 15_000 });
+  if (!answer.ok) return null;
+  const at = answer.stdout.indexOf(guestMarker);
+  if (at < 0) return null;
+  return { descriptor: answer.stdout.slice(0, at), credentials: answer.stdout.slice(at + guestMarker.length) || null };
+}
+
+/** Waits until the provider's preview of T3's port answers, polling over HTTP only. */
+async function waitForPreview(box: Box, timeoutMs: number) {
+  await box.preview(t3Port, { path: descriptorPath, waitMs: timeoutMs });
+}
+
+export async function startT3(
+  box: Box,
+  token: string | null,
+  restart = false,
+  found?: T3Status,
+  lap: (step: string) => void = () => {},
+  readiness: T3Readiness = t3Readiness(),
+): Promise<T3Server> {
   let descriptor = found ? found.descriptor : await probeT3(box);
   // What the VM recorded holds until the server starts again here. Undefined: read it below.
   let credentials = found?.credentials;
@@ -588,11 +700,11 @@ export async function startT3(box: Box, token: string | null, restart = false, f
     credentials = undefined;
   }
   if (!descriptor) {
-    const options = {
-      name: "t3",
-      ready: { http: { port: t3Port, path: "/.well-known/t3/environment" } },
-      readyTimeoutMs: 120_000,
-    };
+    const readyTimeoutMs = 120_000;
+    const options =
+      readiness === "preview"
+        ? { name: "t3", ready: { http: { port: t3Port, path: descriptorPath } }, readyTimeoutMs }
+        : { name: "t3" };
     try {
       await box.start(`bash ${root}/start-t3.sh`, options);
     } catch (error) {
@@ -600,18 +712,41 @@ export async function startT3(box: Box, token: string | null, restart = false, f
       if (!(error instanceof Error && error.message.includes("already running"))) throw error;
       await box.process("t3").restart();
     }
-    descriptor = await probeT3(box);
-    if (!descriptor) throw new Error("The T3 server started but does not answer. See its log in the VM.");
+    lap(readiness === "preview" ? "T3 launch + SDK preview readiness" : "T3 process launch");
     credentials = undefined;
+    if (readiness === "preview") {
+      descriptor = await probeT3(box);
+      lap("probe descriptor (exec)");
+    } else {
+      const local = await waitInGuest(box, readyTimeoutMs);
+      if (!local) throw new Error("The T3 server started but does not answer inside the VM. See its log in the VM.");
+      lap("guest-local readiness");
+      descriptor = local.descriptor;
+      if (readiness !== "split") credentials = local.credentials;
+      await waitForPreview(box, 60_000);
+      lap("provider preview readiness");
+      if (readiness === "split") {
+        // The default path's own descriptor probe, kept so the split adds up to it.
+        descriptor = await probeT3(box);
+        lap("probe descriptor (exec)");
+      }
+    }
+    if (!descriptor) throw new Error("The T3 server started but does not answer. See its log in the VM.");
   }
-  token ??= (
-    await check(
-      box,
-      `. ${root}/env && t3 auth session issue --base-dir ${t3DataDir} --ttl 30d --label 'VM Bridge' --token-only`,
-      "Issuing a T3 session",
-    )
-  ).trim();
-  if (credentials === undefined) credentials = await box.files.read(startedCredentialsPath).catch(() => null);
+  if (token == null) {
+    token = (
+      await check(
+        box,
+        `. ${root}/env && t3 auth session issue --base-dir ${t3DataDir} --ttl 30d --label 'VM Bridge' --token-only`,
+        "Issuing a T3 session",
+      )
+    ).trim();
+    lap("session token creation");
+  }
+  if (credentials === undefined) {
+    credentials = await box.files.read(startedCredentialsPath).catch(() => null);
+    lap("read sign-in fingerprint");
+  }
   return { descriptor: JSON.parse(descriptor) as T3Server["descriptor"], token, credentials };
 }
 

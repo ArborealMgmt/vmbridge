@@ -38,7 +38,7 @@ import {
   type WorktreeState,
 } from "./vm/opencode.ts";
 import { syncSkills } from "./vm/skills.ts";
-import { checkoutRoot, cloneProgram, credentialsFingerprint, prepareVm, quote, readCodexAuth, root, runProgram, resolveT3Version, startT3, t3Port, writeCodexAuth, writeCredentials, type VmCredentials } from "./vm/runtime.ts";
+import { checkoutRoot, cloneProgram, credentialsFingerprint, prepareVm, quote, readCodexAuth, root, runProgram, resolveT3Version, startT3, t3Port, t3Readiness, writeCodexAuth, checkpointScrub, scrubForCheckpoint, writeCredentials, type VmCredentials } from "./vm/runtime.ts";
 
 type FleetEvents = {
   /** The VM can serve OpenCode, even if T3 has not connected yet. */
@@ -755,7 +755,7 @@ export class Fleet extends EventEmitter<FleetEvents> {
     // Woken for OpenCode on a VM it ran on before, so its files and sign-ins are there: it starts beside the preparing.
     const early = this.openCodeWakes.has(vm.id) && vm.opencodePassword && !this.opencodes.has(vm.id) ? this.openCodeFlight(vm.id, () => {}, box) : undefined;
     // A preview failure must not let cleanup race a command still writing to the VM.
-    const preparing = prepareVm(box, version, credentials, fingerprint, signal);
+    const preparing = prepareVm(box, version, credentials, fingerprint, signal, t3Readiness());
     const previewing = box.preview(t3Port);
     previewing.catch(() => {});
     const setup = await preparing;
@@ -799,7 +799,8 @@ export class Fleet extends EventEmitter<FleetEvents> {
     }
     this.emit("prepared", vm.id);
     this.emit("wakeDetail", vm.id, "Starting T3");
-    let server = await startT3(box, vm.t3Token, restart, setup.t3);
+    // Each step of the start is its own lap, prefixed so the trace still groups them under the start.
+    let server = await startT3(box, vm.t3Token, restart, setup.t3, (step) => watch.lap(`start T3 > ${step}`));
     watch.lap("start T3, session");
     if (server.descriptor.orchestrationProtocolVersion !== 2) {
       throw new Error(`T3 ${version} speaks orchestration protocol ${server.descriptor.orchestrationProtocolVersion}. VM Bridge supports 2.`);
@@ -947,7 +948,33 @@ export class Fleet extends EventEmitter<FleetEvents> {
   private async sleepBox(vmId: string, driver: Driver, box: Box) {
     this.boxes.delete(vmId);
     this.prepared.delete(vmId);
-    const { checkpoint } = await driver.sleep(box);
+    const vm = this.store.vm(vmId);
+    // A checkpoint keeps the whole disk, so sign-ins leave it first (resume pilot). Codex may have refreshed its own
+    // tokens on the VM: VM Bridge takes those first, or the refresh would be lost with the file.
+    const scrub = Boolean(vm && providers[vm.provider].features.sleep === "checkpoint" && checkpointScrub());
+    if (scrub) {
+      const codexAuth = await readCodexAuth(box).catch(() => null);
+      try {
+        if (codexAuth) await this.agents.adoptCodex(codexAuth, vmId);
+      } catch {
+        // VM Bridge keeps the sign-in it has.
+      }
+    }
+    let checkpoint: string | undefined;
+    try {
+      if (scrub) await scrubForCheckpoint(box);
+      ({ checkpoint } = await driver.sleep(box));
+    } catch (error) {
+      // The sandbox may still run, without some or all of its sign-ins: give them back so it stays usable until it
+      // sleeps again. The sleep's own error is the one to report.
+      if (scrub && vm) {
+        try {
+          const credentials = await this.credentials(vm.provider);
+          await writeCredentials(box, credentials, credentialsFingerprint(credentials, this.store.encryption));
+        } catch {}
+      }
+      throw error;
+    }
     this.store.updateVm(vmId, { checkpoint: checkpoint ?? null, lastSleptAt: Date.now() });
   }
 
