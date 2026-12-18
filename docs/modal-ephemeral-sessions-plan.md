@@ -40,6 +40,25 @@ bun scripts/live.ts railway --base http://127.0.0.1:3790 --agent
 Set `VMBRIDGE_KEY_FILE` to the private key file for the pilot dashboard before
 running either command.
 
+### First Railway baseline
+
+The 2026-12-18 provider-only run used Railway's trial-compatible 1 vCPU, 2 GB
+sandbox and a public scratch repository. The base built in 91 seconds. The
+checkpoint and shutdown took 4.7 seconds, and the restore took 33.2 seconds
+through the dashboard readiness check. The restored checkout was readable.
+
+| Restore stage | Time |
+|---|---:|
+| Railway creates a sandbox from the checkpoint | 8.1 s |
+| VM preparation and preview | 4.5 s |
+| T3 starts and creates or reuses a session | 18.6 s |
+| Socket connection and config | 1.6 s |
+
+This is one run without an agent turn. It establishes that the driver restores
+the checkout on a replacement sandbox and that T3 startup is the largest
+measured component. It leaves prompt acceptance and first agent output to the
+authenticated run.
+
 ## Goal and scope
 
 A developer starts a background thread in T3 and can close the client after the prompt is accepted. The thread gets its own Modal sandbox. Once a turn reaches a safe idle boundary, VM Bridge saves the workspace and releases the sandbox. Reopening the thread shows its history. A follow-up starts a new sandbox and continues the same task, including uncommitted edits.
