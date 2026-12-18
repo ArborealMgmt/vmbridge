@@ -1,10 +1,49 @@
 # Modal-backed T3 background sessions
 
+## First experiment. Select the provider by measured restore time
+
+Use the isolated `experiment/ephemeral-resume` branch based on upstream v1.1.38
+(`7b6fd45`). Run the unchanged Railway checkpoint path first. The rest of this
+document describes the reviewed Modal design, which also supplies the
+provider-independent preservation and isolation gates. Choose the provider
+before adding dedicated placement or a new driver.
+
+1. Configure a loopback-only VM Bridge with its own `VMBRIDGE_HOME`, dashboard
+   key, and database. Connect a dedicated Railway environment with no shared
+   services or production credentials. Use the default public scratch repository
+   in `scripts/live.ts`. Start with the provider-only run, then enable `--agent`
+   once the pilot Codex credential is configured. The live script creates and
+   deletes provider objects, so use a disposable environment.
+2. Run three smoke cycles. Match the VM ID in the live script’s output to the
+   bridge’s `[wake …]` trace. Record provider wake, VM preparation and preview,
+   T3 start, socket connection, prompt acceptance, and first agent event.
+   The existing script measures prompt acceptance and turn completion. Keep
+   completion as a separate metric and use T3 events to measure first agent
+   output. Capture failures and cleanup results alongside successful timings.
+3. If the provider is the bottleneck, compare Modal on the same pinned runtime,
+   repository and equivalent saved workspace. If bridge startup dominates, try
+   a pinned prebuild and a restore path that skips reinstalling dependencies and
+   checking unused harnesses. Preserve access checks and workspace integrity.
+   Use at least 20 comparable restores before treating p95 as a release gate.
+
+Pilot target: p95 under 15 seconds from follow-up request to T3 accepting it on a
+restored sandbox. Measure initial UI acknowledgement and first agent output
+separately. An immediate acknowledgement can improve responsiveness while a
+restore is pending. It cannot substitute for meeting the restore target.
+
+```bash
+bun scripts/live.ts railway --base http://127.0.0.1:3790
+bun scripts/live.ts railway --base http://127.0.0.1:3790 --agent
+```
+
+Set `VMBRIDGE_KEY_FILE` to the private key file for the pilot dashboard before
+running either command.
+
 ## Goal and scope
 
 A developer starts a background thread in T3 and can close the client after the prompt is accepted. The thread gets its own Modal sandbox. Once a turn reaches a safe idle boundary, VM Bridge saves the workspace and releases the sandbox. Reopening the thread shows its history. A follow-up starts a new sandbox and continues the same task, including uncommitted edits.
 
-Use the existing [Arboreal VM Bridge fork](https://github.com/ArborealMgmt/vmbridge) on an opt-in pilot branch based on the v1.1.37 release commit (`5488260`). Pilot one repository, one Codex harness, and one test operator with a separate bridge database and pairing. An unmodified T3 client is the target. Phase 0 must prove that the existing protocol can represent this flow before we commit to it. Existing projects, provider selection, Instabox harvesting, and interactive devboxes stay on their current code paths. Scheduled runs, OpenCode, child agents, live preview continuity, and a shared-worker service are outside the pilot. Reconcile the pilot with Cena’s deployed retirement changes before any later promotion.
+Use the existing [Arboreal VM Bridge fork](https://github.com/ArborealMgmt/vmbridge) on an opt-in branch. Pilot one repository, one Codex harness, and one test operator with a separate bridge database and pairing. An unmodified T3 client is the target. Phase 0 must prove that the existing protocol can represent this flow before we commit to it. Existing projects, provider selection, Instabox harvesting, and interactive devboxes stay on their current code paths. Scheduled runs, OpenCode, child agents, live preview continuity, and a shared-worker service are outside the pilot. Reconcile the pilot with Cena’s deployed retirement changes before any later promotion.
 
 ## What to reuse
 
