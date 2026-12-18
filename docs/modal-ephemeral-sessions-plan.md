@@ -59,6 +59,39 @@ the checkout on a replacement sandbox and that T3 startup is the largest
 measured component. It leaves prompt acceptance and first agent output to the
 authenticated run.
 
+### Continue the pilot on another VM
+
+1. Check out `experiment/ephemeral-resume` from the Arboreal fork. Install with
+   `bun install --frozen-lockfile` using the version pinned in `package.json`.
+   Start a fresh loopback VM Bridge with its own `VMBRIDGE_HOME` and dashboard
+   key. Use the pilot project token from the operator's secret store. Query
+   Railway's `projectToken { environmentId }` using the `Project-Access-Token`
+   header to verify scope and discover the environment ID. Enter both through
+   the local bridge settings using token type `project-token` and the trial
+   size `1x2`. Generate a new local dashboard key on the VM.
+2. Run the provider-only baseline on the public scratch repository. Capture
+   the bridge's wake lap timings alongside the test script. Confirm the
+   sandbox ID changes and the scratch checkout survives. Keep the pilot
+   sequential to avoid overlapping measurements and trial capacity limits.
+3. Split the current `start T3, session` lap into process launch, guest-local
+   readiness, provider preview readiness, and session-token creation. Test
+   a guest-local readiness probe on Railway after proving the timing delta
+   and verifying authentication and transport still work. Reuse the existing
+   base image and compare against the baseline. Keep the first implementation
+   focused on restore latency.
+4. After the provider-only result is repeatable, configure only the Codex
+   harness using an approved development credential. Run the restore with
+   `--agent`, then prove a follow-up in the same T3 thread and Codex session
+   across physical sandbox replacement, including tracked and untracked test
+   edits. Use dummy credentials for checkpoint-boundary tests. Keep real
+   credentials out of checkpointed state before running authenticated captures.
+
+At handoff, the branch has passed type checking and the upstream lifecycle test
+file, and one Railway provider-only run completed and deleted its test sandbox.
+The separate Railway test environment has a reusable base checkpoint. Move the
+configuration through the secret store. There is no need to copy the original
+bridge database, encryption key, CLI login, or dashboard password.
+
 ## Goal and scope
 
 A developer starts a background thread in T3 and can close the client after the prompt is accepted. The thread gets its own Modal sandbox. Once a turn reaches a safe idle boundary, VM Bridge saves the workspace and releases the sandbox. Reopening the thread shows its history. A follow-up starts a new sandbox and continues the same task, including uncommitted edits.
