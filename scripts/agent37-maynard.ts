@@ -127,7 +127,9 @@ if (action === "build") {
       await check(box, `umask 077; nohup setsid maynard bash ${path}/local.sh ${mode} >/var/log/maynard-dev.log 2>&1 </dev/null &`, "Launching dev");
       log("Launch requested. Check readiness with health. Guest log is /var/log/maynard-dev.log.");
     } else if (action === "stop") {
-      log(await check(box, "maynard node scripts/development/session.js stop dev", "Stopping dev"));
+      // Tell the launcher first so a stop between its two start attempts cannot start dev again.
+      const launcher = `pkill -TERM -u node -f '^bash ${path}/local.sh ' || true`;
+      log(await check(box, `${launcher}; maynard node scripts/development/session.js stop dev`, "Stopping dev"));
     } else {
       log(await check(box, `maynard node ${path}/health.cjs`, "App probe"));
     }
