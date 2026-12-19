@@ -11,7 +11,7 @@ import { provideBranch, removeBranch } from "./agent37-maynard-neon.ts";
 const [action, arg, directory, source] = process.argv.slice(2);
 const keyFile = process.env.AGENT37_KEY_FILE;
 if (!keyFile || !action || !arg) {
-  throw new Error("Set AGENT37_KEY_FILE. Use build recipe.sh script-directory source.pack, restore/remove-image snapshot-id or start/health/stop/discard sandbox-id (discard sandbox-id keep-branch skips Neon cleanup).");
+  throw new Error("Set AGENT37_KEY_FILE. Use build recipe.sh script-directory source.pack, restore/remove-image snapshot-id or start/health/stop/discard sandbox-id (start sandbox-id [neon|provided|local]; discard sandbox-id keep-branch skips Neon cleanup).");
 }
 const driver = agent37Provider.open({ values: { apiKey: (await Bun.file(keyFile).text()).trim() } });
 const restoredLabels = { purpose: "maynard-restore" };
@@ -45,6 +45,21 @@ async function installBranch(box: Box, id: string) {
   await box.files.write(staging, JSON.stringify(record, null, 2) + "\n", { mode: 0o600 });
   await check(box, `maynard sh -c 'umask 077; mkdir -p .cache/maynard-session && cat > .cache/maynard-session/neon-dev-db.json' < ${staging}; status=$?; rm -f ${staging}; exit $status`,
     "Installing the Neon branch record");
+}
+
+/**
+ * Installs the host's maynard-dev Neon key where the image's `maynard` wrapper loads it, so the app
+ * user's pnpm dev and db:* commands create this worktree's branch on demand. Only restored sandboxes
+ * get it, after the image checks; never a builder or a snapshot this driver captures.
+ */
+async function installKey(box: Box) {
+  const value = process.env.NEON_API_KEY?.trim();
+  if (!value) return false;
+  const staging = `/tmp/neon-key-${crypto.randomUUID()}`;
+  await box.files.write(staging, value + "\n", { mode: 0o600 });
+  await check(box, `install -d -o root -g node -m 750 /etc/maynard && install -o root -g node -m 640 ${staging} /etc/maynard/neon-api-key; status=$?; rm -f ${staging}; exit $status`,
+    "Installing the Neon key");
+  return true;
 }
 
 async function upload(box: Box, bytes: Uint8Array) {
@@ -112,7 +127,10 @@ if (action === "build") {
   log(`Restore ${box.id}`);
   try {
     await verify(box);
-    log(`Verified. Start with: bun scripts/agent37-maynard.ts start ${box.id}`);
+    log(await installKey(box)
+      ? "Verified. Installed the Neon key; the sandbox creates its own branch when dev or db:* first needs one."
+      : "Verified. No NEON_API_KEY on the host, so the sandbox has no Neon key yet; start installs it.");
+    log(`Start dev with: bun scripts/agent37-maynard.ts start ${box.id}`);
   } catch (error) {
     await driver.destroy(box.id);
     throw error;
@@ -135,9 +153,14 @@ if (action === "build") {
   } else {
     const box = await driver.connect(arg);
     if (action === "start") {
-      // `start <id> local` keeps the seeded local PostgreSQL; the default is a Neon branch.
-      const mode = directory === "local" ? "local" : "neon";
-      if (mode === "neon") await installBranch(box, arg);
+      // Default: the sandbox's own Neon key creates or renews its branch. `provided` creates the branch from
+      // the host and installs only its record. `local` keeps the seeded local PostgreSQL.
+      const mode = directory === "local" || directory === "provided" ? directory : "neon";
+      if (mode === "provided") await installBranch(box, arg);
+      if (mode === "neon" && !(await installKey(box))) {
+        const present = await check(box, "test -s /etc/maynard/neon-api-key && echo yes || echo no", "Checking for a Neon key");
+        if (present.trim() !== "yes") throw new Error("Set NEON_API_KEY on the host to install the sandbox's Neon key, or start with provided or local.");
+      }
       await check(box, `umask 077; nohup setsid maynard bash ${path}/local.sh ${mode} >/var/log/maynard-dev.log 2>&1 </dev/null &`, "Launching dev");
       log("Launch requested. Check readiness with health. Guest log is /var/log/maynard-dev.log.");
     } else if (action === "stop") {

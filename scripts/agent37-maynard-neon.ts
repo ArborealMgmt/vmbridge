@@ -1,6 +1,7 @@
-// Host side of a sandbox's Neon dev database. The Neon key stays on the host; the sandbox
-// receives only its own branch's record (MaynardApp's MAYNARD_NEON_PROVIDED mode). A new
-// branch gets role passwords of its own, so the record opens no other branch.
+// Host side of a sandbox's Neon dev database. By default the sandbox holds the maynard-dev key and
+// makes its own branch; the host only deletes it on discard. In `start <id> provided` the key stays on
+// the host and the sandbox receives only its own branch's record (MaynardApp's MAYNARD_NEON_PROVIDED
+// mode). A new branch gets role passwords of its own, so that record opens no other branch.
 const API = "https://console.neon.tech/api/v2";
 // MaynardApp's maynard-dev project and the shape its neon-dev-db.js expects.
 const PROJECT = process.env.MAYNARD_NEON_PROJECT_ID || "silent-thunder-71722636";
