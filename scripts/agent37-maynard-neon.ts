@@ -21,7 +21,7 @@ export type NeonRecord = {
 
 function key() {
   const value = process.env.NEON_API_KEY?.trim();
-  if (!value) throw new Error("Set NEON_API_KEY on the host (the maynard-dev project key); it never enters the sandbox.");
+  if (!value) throw new Error("Set NEON_API_KEY on the host (the maynard-dev project key).");
   return value;
 }
 
@@ -91,12 +91,18 @@ export async function provideBranch(name: string, log: (message: string) => void
   };
 }
 
-/** Deletes branch `name`; a missing branch is fine. */
-export async function removeBranch(name: string, log: (message: string) => void) {
-  if (!BRANCH.test(name)) throw new Error(`Not a worktree branch name: ${name}`);
+/**
+ * Deletes every worktree branch of one machine, `wt-<machine>-<12 hex>`: a sandbox holding the key can
+ * create one per worktree. None is fine.
+ */
+export async function removeMachineBranches(machine: string, log: (message: string) => void) {
+  if (!/^[a-z0-9-]{1,24}$/.test(machine)) throw new Error(`Not a machine name: ${machine}`);
+  const pattern = new RegExp(`^wt-${machine.replace(/-/g, "\\-")}-[0-9a-f]{12}$`);
   const { branches } = await api<{ branches: Branch[] }>("GET", "/branches");
-  const branch = branches.find(candidate => candidate.name === name);
-  if (!branch) { log(`No Neon branch ${name}`); return; }
-  await api("DELETE", `/branches/${branch.id}`);
-  log(`Deleted Neon branch ${name}`);
+  const mine = branches.filter(branch => pattern.test(branch.name) && !branch.protected);
+  if (!mine.length) { log(`No Neon branches for ${machine}`); return; }
+  for (const branch of mine) {
+    await api("DELETE", `/branches/${branch.id}`);
+    log(`Deleted Neon branch ${branch.name}`);
+  }
 }
