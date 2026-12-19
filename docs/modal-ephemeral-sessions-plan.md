@@ -243,3 +243,33 @@ Start at two concurrent tasks with a provider budget cap. Stop new Modal admissi
 AGY, using Gemini 4 Carbon on Ganesha, reviewed the first draft on 2026-12-18. It found four high-priority risks: stalled turns can outlive the capture window, credentials can land in included files, T3 might lack the required client states, and snapshot expiry can erase unpublished work. The revised plan adds a gate and acceptance test for each. AGY also flagged dispatch ambiguity, stuck retirement, image and Git drift, SDK compatibility, and VM-keyed deletion. Those are covered in the spike and failure tests.
 
 The first pilot adopts AGY’s suggestion to defer a multi-prompt queue. For recovery, it uses a scoped encrypted export in place of AGY’s proposed automatic Git shadow refs, which would publish unreviewed workspace content. It keeps positive retirement confirmation before replacement and uses an operator reconciliation path for uncertain outcomes. Phase 0 limits full filesystem snapshot experiments to synthetic data while the checkpoint boundary is validated.
+
+## Agent37 image pilot (December 2026)
+
+Agent37 preserves the VM in memory on a normal pause. Over 30 cycles the
+2 CPU / 4 GB pilot woke to ready in 4.1 s at p50 and 5.1 s at p95. Two
+follow-ups reached T3 in 5.2 s and 5.5 s and retained the native Codex
+thread and both edits. Those two samples do not establish a follow-up p95.
+A memory resume also does not prove replacement recovery. Railway remains
+the evidence for restoring onto a different VM. Treat a paused Agent37 VM
+like a running machine for secrets. Never use a signed-in VM as a base.
+
+The field build pins Node 24.20.0. A local bridge can set
+`VMBRIDGE_BASE_SETUP_SCRIPT` to a trusted credential-free Bash script. The
+bridge reads it on first use, runs it on the blank builder after stopping
+T3, then syncs before snapshotting. A change to the contents invalidates the
+base after restart. Existing VMs do not receive the extra tools. While the
+base builds, new VMs can still start without the tools.
+
+To exercise the same build path without setting up a dashboard, render the
+field recipe in arboreal-ops under `scripts/vmbridge/agent37-field` and run
+
+```sh
+AGENT37_KEY_FILE=/path/to/private/pilot-key bun scripts/agent37-base-smoke.ts \
+  /path/to/rendered-recipe.sh /path/to/agent37-field/probe.sh
+```
+
+This creates billable 4 CPU / 8 GB pilot resources. It runs the probe on a
+fresh restore and again after a pause, then removes the VM and snapshot.
+The probe must be safe to repeat and its output must be safe to log.
+If interrupted, use the logged IDs to check for leftover resources.
