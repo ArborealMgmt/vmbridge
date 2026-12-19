@@ -43,7 +43,7 @@ async function installBranch(box: Box, id: string) {
   const record = await provideBranch(name, log);
   const staging = `/tmp/neon-record-${crypto.randomUUID()}.json`;
   await box.files.write(staging, JSON.stringify(record, null, 2) + "\n", { mode: 0o600 });
-  await check(box, `maynard mkdir -p .cache/maynard-session && install -o node -g node -m 600 ${staging} ${app}/.cache/maynard-session/neon-dev-db.json; status=$?; rm -f ${staging}; exit $status`,
+  await check(box, `maynard sh -c 'umask 077; mkdir -p .cache/maynard-session && cat > .cache/maynard-session/neon-dev-db.json' < ${staging}; status=$?; rm -f ${staging}; exit $status`,
     "Installing the Neon branch record");
 }
 
@@ -141,10 +141,10 @@ if (action === "build") {
       await check(box, `umask 077; nohup setsid maynard bash ${path}/local.sh ${mode} >/var/log/maynard-dev.log 2>&1 </dev/null &`, "Launching dev");
       log("Launch requested. Check readiness with health. Guest log is /var/log/maynard-dev.log.");
     } else if (action === "stop") {
-      // Tell the launcher first so a stop between its two start attempts cannot start dev again.
+      // Tell the launcher first so a stop between its start attempts cannot start dev again.
       // pkill exits 1 when no launcher is running (stopped, or an image older than the trap).
-      const launcher = `pkill -TERM -u node -f '^bash ${path}/local.sh '; test $? -le 1`;
-      log(await check(box, `${launcher}; maynard node scripts/development/session.js stop dev`, "Stopping dev"));
+      const launcher = `{ pkill -TERM -u node -f '^bash ${path}/local.sh '; test $? -le 1; }`;
+      log(await check(box, `${launcher} && maynard node scripts/development/session.js stop dev`, "Stopping dev"));
     } else {
       log(await check(box, `maynard node ${path}/health.cjs`, "App probe"));
     }
