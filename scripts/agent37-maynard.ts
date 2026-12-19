@@ -6,6 +6,7 @@ import { agent37Provider } from "../apps/server/src/providers/agent37.ts";
 import { sizeOf, type Box } from "../apps/server/src/providers/index.ts";
 import { baseSetupScript, prepareSnapshot } from "../apps/server/src/vm/bases.ts";
 import { check, t3Port } from "../apps/server/src/vm/runtime.ts";
+import { provideBranch, removeBranch } from "./agent37-maynard-neon.ts";
 
 const [action, arg, directory, source] = process.argv.slice(2);
 const keyFile = process.env.AGENT37_KEY_FILE;
@@ -23,6 +24,20 @@ const input = {
 const log = (message: string) => console.log(new Date().toISOString(), message);
 const path = "/opt/maynard-image";
 const verify = (box: Box) => check(box, `bash ${path}/verify.sh`, "Checking the private image", 180_000);
+const app = "/home/node/MaynardApp";
+// The guest's own name for its worktree branch (wt-<hostname>-<worktree id>), so the record matches.
+const branchOf = async (box: Box) =>
+  (await check(box, `maynard node -p "require('./scripts/development/lib/neon-dev-db').branchName(process.cwd())"`, "Naming the Neon branch"))
+    .trim().split("\n").at(-1)!;
+
+/** Creates the sandbox's Neon branch from the host and installs only its record, as the app user. */
+async function installBranch(box: Box) {
+  const record = await provideBranch(await branchOf(box), log);
+  const staging = `/tmp/neon-record-${crypto.randomUUID()}.json`;
+  await box.files.write(staging, JSON.stringify(record, null, 2) + "\n", { mode: 0o600 });
+  await check(box, `maynard mkdir -p .cache/maynard-session && install -o node -g node -m 600 ${staging} ${app}/.cache/maynard-session/neon-dev-db.json; status=$?; rm -f ${staging}; exit $status`,
+    "Installing the Neon branch record");
+}
 
 async function upload(box: Box, bytes: Uint8Array) {
   // Bound the retry cost of a lost exec response. Retrying a part overwrites the same bytes.
@@ -96,11 +111,20 @@ if (action === "build") {
     throw new Error("Expected a sandbox created by this pilot's restore command.");
   }
   if (action === "discard") {
+    // Delete the branch first; if the guest cannot name it, the branch expires within two days.
+    try {
+      await removeBranch(await branchOf(await driver.connect(arg)), log);
+    } catch (error) {
+      log(`Neon branch not removed (${(error as Error).message}); it expires on its own.`);
+    }
     await driver.destroy(arg);
   } else {
     const box = await driver.connect(arg);
     if (action === "start") {
-      await check(box, `umask 077; nohup setsid maynard bash ${path}/local.sh >/var/log/maynard-dev.log 2>&1 </dev/null &`, "Launching dev");
+      // `start <id> local` keeps the seeded local PostgreSQL; the default is a Neon branch.
+      const mode = directory === "local" ? "local" : "neon";
+      if (mode === "neon") await installBranch(box);
+      await check(box, `umask 077; nohup setsid maynard bash ${path}/local.sh ${mode} >/var/log/maynard-dev.log 2>&1 </dev/null &`, "Launching dev");
       log("Launch requested. Check readiness with health. Guest log is /var/log/maynard-dev.log.");
     } else if (action === "stop") {
       log(await check(box, "maynard node scripts/development/session.js stop dev", "Stopping dev"));
