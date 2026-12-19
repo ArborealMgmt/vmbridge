@@ -49,15 +49,16 @@ async function installBranch(box: Box, id: string) {
     "Installing the Neon branch record");
 }
 
+/** Removes the installed key file. Processes already started keep their copy in the environment. */
+async function removeKey(box: Box) {
+  await check(box, "rm -rf /etc/maynard", "Removing the Neon key");
+}
+
 /**
  * Installs the host's maynard-dev Neon key where the image's `maynard` wrapper loads it, so the app
  * user's pnpm dev and db:* commands create this worktree's branch on demand. Only restored sandboxes
  * get it, after the image checks; never a builder or a snapshot this driver captures.
  */
-async function removeKey(box: Box) {
-  await check(box, "rm -rf /etc/maynard", "Removing the Neon key");
-}
-
 async function installKey(box: Box) {
   const value = process.env.NEON_API_KEY?.trim();
   if (!value) return false;
@@ -129,6 +130,7 @@ if (action === "build") {
     await driver.destroy(box.id);
   }
 } else if (action === "restore") {
+  if (directory !== undefined && directory !== "provided") throw new Error(`Unknown restore mode ${directory}; omit it or use provided.`);
   const box = await driver.create({ ...input, labels: restoredLabels }, arg);
   log(`Restore ${box.id}`);
   try {
@@ -169,6 +171,7 @@ if (action === "build") {
       const mode = directory ?? "neon";
       if (!["neon", "provided", "local"].includes(mode)) throw new Error(`Unknown start mode ${mode}; use neon, provided or local.`);
       if (mode === "provided") {
+        if (!process.env.NEON_API_KEY?.trim()) throw new Error("Set NEON_API_KEY on the host; provided mode creates the branch from the host.");
         await removeKey(box);
         await installBranch(box, arg);
       }
