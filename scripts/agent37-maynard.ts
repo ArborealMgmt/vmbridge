@@ -5,8 +5,9 @@ import { join } from "node:path";
 import { agent37Provider } from "../apps/server/src/providers/agent37.ts";
 import { sizeOf, type Box } from "../apps/server/src/providers/index.ts";
 import { baseSetupScript, prepareSnapshot } from "../apps/server/src/vm/bases.ts";
+import { browserLayer } from "../apps/server/src/vm/maynard-browser.ts";
 import { installAgy } from "../apps/server/src/vm/pools.ts";
-import { check, t3Port } from "../apps/server/src/vm/runtime.ts";
+import { check, runProgram, t3Port } from "../apps/server/src/vm/runtime.ts";
 import { provideBranch, removeMachineBranches } from "./agent37-maynard-neon.ts";
 
 const [action, arg, directory, source, revision] = process.argv.slice(2);
@@ -131,6 +132,7 @@ if (action === "build") {
   try {
     await prepareSnapshot(box, "0.1.17", recipe);
     await check(box, installAgy, "Installing Antigravity", 150_000);
+    await runProgram(box, browserLayer, "Installing the private preview browser", 360_000);
     await check(box, `install -d -m 755 ${path}`, "Creating the image directory");
     await box.files.write(files, { mode: 0o644 });
     await upload(box, bytes);

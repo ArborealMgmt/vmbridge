@@ -85,6 +85,16 @@ The most recently opened link selects the sandbox for that browser, across
 tabs. Close old tabs before switching. Refresh manually to see code changes.
 The HTTP relay supports requests up to 16 MiB and omits WebSockets.
 
+T3 Preview opens the guest URL `http://127.0.0.1:32671`. T3 users and agents
+can interact with the same tab. The independent phone link opens a separate
+browser session. On private Agent37 VMs running T3 0.1.17, a launcher drops
+Chrome to the dedicated `maynard-browser` account with an empty environment
+apart from its home, user, PATH and locale. Playwright keeps its control pipe.
+Every browser process gets a temporary profile, so logins and other browser
+state may be lost when the browser closes. T3 or Chrome upgrades need a
+matching reviewed version and digest. Browser installation failures are
+reported in the bridge while terminal access remains available.
+
 ## Archiving private MaynardApp threads on Agent37
 
 New dedicated sandboxes become eligible for cleanup seven days after the last

@@ -1,3 +1,4 @@
+import { installBrowser } from "./vm/maynard-browser.ts";
 import { installMaynardDev, privateSkills, startMaynardDev } from "./vm/maynard-dev.ts";
 import { configurePools, poolCredentials, poolKey, usesPools } from "./vm/pools.ts";
 import { randomBytes } from "node:crypto";
@@ -773,10 +774,15 @@ export class Fleet extends EventEmitter<FleetEvents> {
     // Woken for OpenCode on a VM it ran on before, so its files and sign-ins are there: it starts beside the preparing.
     const early = this.openCodeWakes.has(vm.id) && vm.opencodePassword && !this.opencodes.has(vm.id) ? this.openCodeFlight(vm.id, () => {}, box) : undefined;
     // A preview failure must not let cleanup race a command still writing to the VM.
+    // A previous image can need the browser libraries. Overlap that with T3 setup,
+    // and let a failed download leave the terminal and phone relay usable.
+    const browser = vm.privateProjectId && vm.provider === "agent37" && version === "0.1.17"
+      ? installBrowser(box).catch(() => this.failed("prepare T3 Preview", new Error("Browser setup failed"), { vmId: vm.id, provider: vm.provider }))
+      : undefined;
     const preparing = prepareVm(box, version, credentials, fingerprint, signal, t3Readiness());
     const previewing = box.preview(t3Port);
     previewing.catch(() => {});
-    const setup = await preparing;
+    const setup = await preparing.finally(() => browser);
     signal?.throwIfAborted();
     const preview = await previewing;
     signal?.throwIfAborted();
