@@ -2668,6 +2668,71 @@ describe("private MaynardApp restores", () => {
     return context;
   }
 
+  function privateHub() {
+    const ctx = field();
+    const hub = new Hub(ctx.store, ctx.settings, ctx.fleet, ctx.traffic, unmeasured);
+    ctx.fleet.onConnect = async () => {};
+    return { ...ctx, hub };
+  }
+
+  test("fresh private roots and worktrees, durable routing and concurrent command retries", async () => {
+    const { hub, store, fleet, settings, traffic } = privateHub();
+    const tag = "orchestration.launchThread";
+    const root = { projectId: app.id, commandId: "first", workspaceStrategy: { type: "root" } };
+    const [a, retry] = await Promise.all([hub.prepare(tag, root, true), hub.prepare(tag, root, true)]);
+    expect(retry.vmId).toBe(a.vmId);
+    expect(retry.payload.threadId).toBe(a.payload.threadId);
+    expect(fleet.nextThreadVm(app.id)).toBeNull();
+    const b = await hub.prepare(tag, { projectId: app.id, threadId: "second" }, true);
+    expect(b.payload.workspaceStrategy).toEqual({ type: "root" });
+    const workspaceStrategy = { type: "worktree", baseRef: "main" };
+    const c = await hub.prepare(tag, { projectId: app.id, threadId: "third", workspaceStrategy }, true);
+    expect(c.payload.workspaceStrategy).toEqual(workspaceStrategy);
+    expect(new Set([a.vmId, b.vmId, c.vmId]).size).toBe(3);
+    expect(store.vms()).toHaveLength(3);
+    hub.close();
+    const reopened = new Hub(store, settings, fleet, traffic, unmeasured);
+    expect(reopened.route({ projectId: app.id, threadId: "second" })).toBe(b.vmId);
+    expect((await reopened.prepare(tag, root, true)).vmId).toBe(a.vmId);
+    reopened.close();
+  });
+
+  test("private dispatch and bootstrap get fresh VMs up to 20 including the primary", async () => {
+    const { hub, store, fleet } = privateHub();
+    const primary = await fleet.place(app.id);
+    const tag = "orchestration.dispatchCommand";
+    const create = { type: "thread.create", projectId: app.id, threadId: "direct" };
+    const a = await hub.prepare(tag, create, true);
+    expect(a.vmId).not.toBe(primary);
+    const start = { type: "thread.turn.start", threadId: "boot", bootstrap: { createThread: { projectId: app.id } } };
+    const b = await hub.prepare(tag, start, true);
+    expect(b.vmId).not.toBe(a.vmId);
+    expect(b.vmId).not.toBe(primary);
+    for (let n = 3; n < 20; n++) {
+      await hub.prepare(tag, { ...create, threadId: "direct-" + n }, true);
+    }
+    await expect(hub.prepare(tag, { ...create, threadId: "overflow" }, true)).rejects.toThrow("limit of 20");
+    expect((await hub.prepare(tag, start, true)).vmId).toBe(b.vmId);
+    expect(store.vms()).toHaveLength(20);
+    hub.close();
+  });
+
+  test("a cancelled private setup or failed restore cannot reuse the primary", async () => {
+    const { hub, store, fleet, driver } = privateHub();
+    const primary = await fleet.place(app.id);
+    const controller = new AbortController();
+    const launch = { projectId: app.id, threadId: "cancelled" };
+    const tag = "orchestration.launchThread";
+    await expect(hub.prepare(tag, launch, true, detail => {
+      if (detail.includes("prebuilt")) controller.abort();
+    }, controller.signal)).rejects.toThrow();
+    expect(store.threadVm("cancelled")).toBeNull();
+    driver.create = async () => { throw new Error("quota"); };
+    await expect(hub.prepare(tag, launch, true)).rejects.toThrow("quota");
+    expect(store.vms().map(vm => vm.id)).toEqual([primary]);
+    hub.close();
+  });
+
   test("bypasses stock VMs, records the existing checkout, and isolates it after restart", async () => {
     const { store, fleet, driver, calls, newFleet } = field();
     store.insertVm({ id: "stock", provider: "agent37", name: "stock", state: "sleeping", size: "4x8", createdAt: 0 });
@@ -2690,6 +2755,25 @@ describe("private MaynardApp restores", () => {
     store.insertProject({ ...app, id: "second" });
     await fleet.place("second");
     expect(snapshots).toEqual(["nightly1", "nightly2"]);
+  });
+
+  test("private instructions survive dashboard updates without changing the shared defaults", async () => {
+    const { fleet, skills, synced, store } = field();
+    skills.instructions.save("AGENTS.md", "Original");
+    const id = await fleet.place(app.id);
+    const initial = synced.at(-1)!.instructions;
+    expect(initial.find(i => i.agent === "codex")?.text).toStartWith("Original");
+    for (const agent of ["codex", "claude"]) expect(initial.find(i => i.agent === agent)?.text).toContain("pnpm dev");
+    expect(skills.state().instructions.every(i => !i.text.includes("Agent37"))).toBe(true);
+    const fingerprint = store.vm(id)?.skills;
+    await fleet.shareSkills();
+    expect(synced).toHaveLength(1);
+    skills.instructions.save("CLAUDE.md", "Additional");
+    await fleet.shareSkills();
+    expect(store.vm(id)?.skills).not.toBe(fingerprint);
+    const claude = synced.at(-1)!.instructions.find(i => i.agent === "claude")!;
+    expect(claude.text).toStartWith("Additional");
+    expect(claude.text).toContain("MaynardApp on Agent37");
   });
 
   test("no billable create on an invalid pointer or missing repository access", async () => {

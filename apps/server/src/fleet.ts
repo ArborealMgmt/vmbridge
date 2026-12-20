@@ -1,3 +1,4 @@
+import { installMaynardDev, privateSkills } from "./vm/maynard-dev.ts";
 import { configurePools, poolCredentials, poolKey, usesPools } from "./vm/pools.ts";
 import { randomBytes } from "node:crypto";
 import { EventEmitter } from "node:events";
@@ -837,6 +838,7 @@ export class Fleet extends EventEmitter<FleetEvents> {
       watch.lap("open T3 socket");
       this.emit("wakeDetail", vm.id, "Reading T3's settings");
       if (credentials.poolKey) await configurePools(backend, credentials.poolKey, vm.t3Credentials !== fingerprint);
+      if (vm.privateProjectId) await installMaynardDev(box);
       this.store.updateVm(vm.id, { t3Token: server.token, t3Version: version, t3Credentials: server.credentials, lastConnectedAt: Date.now() });
       await this.onConnect(vm.id, backend);
       watch.lap("read T3 config");
@@ -931,7 +933,8 @@ export class Fleet extends EventEmitter<FleetEvents> {
    */
   private async syncSkills(vmId: string, box: Box, manifest?: string | null) {
     const vm = this.store.vm(vmId);
-    const state = this.skills.state(Boolean(vm && hasScreen(vm.provider)));
+    const shared = this.skills.state(Boolean(vm && hasScreen(vm.provider)));
+    const state = vm?.privateProjectId ? privateSkills(shared) : shared;
     if (!state.skills.length && !state.instructions.length && !vm?.skills) return false;
     const started = performance.now();
     let changed: boolean;
@@ -956,7 +959,9 @@ export class Fleet extends EventEmitter<FleetEvents> {
         this.exclusive(vmId, async () => {
           const box = this.boxes.get(vmId);
           const vm = this.store.vm(vmId);
-          if (!box || !vm || !this.backend(vmId) || vm.skills === this.skills.state(hasScreen(vm.provider)).fingerprint) return;
+          if (!box || !vm || !this.backend(vmId)) return;
+          const state = this.skills.state(hasScreen(vm.provider));
+          if (vm.skills === (vm.privateProjectId ? privateSkills(state) : state).fingerprint) return;
           await this.syncSkills(vmId, box);
         }).catch(() => {}),
       ),
@@ -1471,10 +1476,55 @@ export class Fleet extends EventEmitter<FleetEvents> {
   nextThreadVm(projectId: string): string | null {
     const project = this.store.project(projectId);
     const primary = project && primaryVm(project);
-    if (!project || !primary) return null;
+    if (!project || !primary || this.store.vm(primary.vmId)?.privateProjectId) return null;
     if (!primary.checkoutPath) return primary.vmId;
     const choice = this.threadChoice(project, primary.vmId, new Set());
     return choice?.kind === "use" ? choice.load.vmId : null;
+  }
+
+  /** A private T3 launch never falls back to a shared checkout, even after a failed restore. */
+  async placePrivateThread(projectId: string, request: {
+    threadId: string;
+    commandId?: string;
+    fingerprint: string;
+    progress: (detail: string) => void;
+    signal?: AbortSignal;
+  }) {
+    const { commandId, fingerprint, progress, threadId } = request;
+    const signal = request.signal ?? new AbortController().signal;
+    return this.exclusive(`project:${projectId}`, async () => {
+      signal.throwIfAborted();
+      const project = this.project(projectId);
+      // Another launch may have committed while we waited for the project lock.
+      const previous = commandId ? this.store.command(commandId) : null;
+      if (previous && previous.fingerprint !== fingerprint) throw new Error("This commandId was already used for another request.");
+      const existing = previous?.vmId ?? this.store.threadVm(threadId);
+      if (existing) {
+        if (!project.vms.some(entry => entry.vmId === existing)) throw new Error("This project has no checkout on that VM.");
+        return { vmId: existing, threadId: previous?.threadId ?? threadId };
+      }
+      if (!maynardPointer(project, "agent37", "4x8")) throw new Error("The private MaynardApp image is not configured.");
+      const limit = 20;
+      if (project.vms.filter(entry => this.store.vm(entry.vmId)?.state !== "gone").length >= limit) {
+        throw new Error(`MaynardApp has reached its limit of ${limit} VMs. Resume an existing thread or remove an unused VM before starting another.`);
+      }
+      progress("Restoring a fresh MaynardApp sandbox");
+      const vm = await this.create({ provider: "agent37", size: "4x8", project, signal, discardOnError: true });
+      try {
+        await this.setUp(vm.id, projectId, progress, { signal });
+        signal.throwIfAborted();
+        // Publish both routes before unlocking, including for retries with a generated thread ID.
+        if (commandId) {
+          this.store.saveCommand(commandId, vm.id, fingerprint, threadId);
+          if (this.store.command(commandId)?.vmId !== vm.id) throw new Error("This commandId was already used for another request.");
+        }
+        if (!this.store.claimThread(threadId, vm.id)) throw new Error("This thread already belongs to another VM.");
+        return { vmId: vm.id, threadId };
+      } catch (error) {
+        await this.destroy(vm.id).catch(cause => this.failed("remove unused sandbox", cause, { vmId: vm.id, provider: vm.provider }));
+        throw error;
+      }
+    });
   }
 
   private project(projectId: string): ProjectRow {
