@@ -12,6 +12,7 @@ import { sleep, type OpenSocket } from "./runtime.ts";
 import type { Traffic } from "./traffic.ts";
 import { Backend, TokenRejected } from "./vm/backend.ts";
 import type { AgentAuth } from "./agent-auth/profiles.ts";
+import { currentImage, maynardPointer, maynardRoot, prepareMaynard, type PrivateImage } from "./vm/maynard.ts";
 import { githubName } from "./gateway/repos.ts";
 import { hasLiveWork, type Shell } from "./gateway/types.ts";
 import type { Skills } from "./skills.ts";
@@ -374,7 +375,7 @@ export class Fleet extends EventEmitter<FleetEvents> {
   }
 
   /** Creates a VM, on the default provider and size unless told otherwise. It is not started or connected yet. */
-  async create(choice: { provider?: ProviderId; size?: VmSize; discardOnError?: boolean; signal?: AbortSignal } = {}): Promise<VmRow> {
+  async create(choice: { project?: ProjectRow; provider?: ProviderId; size?: VmSize; discardOnError?: boolean; signal?: AbortSignal } = {}): Promise<VmRow> {
     choice.signal?.throwIfAborted();
     this.refuse();
     const provider = choice.provider ?? this.available();
@@ -383,8 +384,11 @@ export class Fleet extends EventEmitter<FleetEvents> {
     const size = choice.size ?? this.defaultSize(provider);
     if (!hasSize(provider, size)) throw new Error(`${providers[provider].label} has no ${size} size.`);
     const driver = this.driver(provider);
+    const pointer = maynardPointer(choice.project, provider, size);
+    const image = pointer ? await currentImage(pointer, this.secrets.get("github.token") ?? undefined, choice.signal) : undefined;
+    choice.signal?.throwIfAborted();
     const id = shortId();
-    this.store.insertVm({ id, provider, name: `vm-${id.slice(0, 6)}`, size, state: "provisioning", createdAt: Date.now() });
+    this.store.insertVm({ id, privateProjectId: image ? choice.project!.id : null, provider, name: `vm-${id.slice(0, 6)}`, size, state: "provisioning", createdAt: Date.now() });
     this.emit("changed");
     // Under the VM's lock, so deleting a VM that is still being created waits and then deletes it at the provider too.
     return this.exclusive(id, async () => {
@@ -393,7 +397,7 @@ export class Fleet extends EventEmitter<FleetEvents> {
       let box: Box;
       let based: boolean;
       try {
-        ({ box, based } = await this.createBox(provider, driver, { key: id, size: sizeOf(provider, size), labels: this.labels(), ports: vmPorts, signal: choice.signal }));
+        ({ box, based } = await this.createBox(provider, driver, { key: id, size: sizeOf(provider, size), labels: this.labels(), ports: vmPorts, signal: choice.signal }, image));
         watch.lap(based ? "provider create from base snapshot" : "provider create");
       } catch (error) {
         this.traffic.record({ kind: "provider", operation: "create VM", vmId: id, status: "error" });
@@ -438,7 +442,7 @@ export class Fleet extends EventEmitter<FleetEvents> {
    * Creates a VM at the provider from the current base snapshot, or the plain way when there is none yet. Then starts
    * building a new snapshot when one is due.
    */
-  private async createBox(provider: ProviderId, driver: Driver, input: CreateVm): Promise<{ box: Box; based: boolean }> {
+  private async createBox(provider: ProviderId, driver: Driver, input: CreateVm, image?: PrivateImage): Promise<{ box: Box; based: boolean }> {
     const { signal } = input;
     // Leftover VMs can hold the last VM the provider allows.
     signal?.throwIfAborted();
@@ -446,6 +450,18 @@ export class Fleet extends EventEmitter<FleetEvents> {
     signal?.throwIfAborted();
     if (Date.now() - (this.reconciledAt.get(provider) ?? -Infinity) >= reconcileEveryMs) await this.reconcile(provider);
     signal?.throwIfAborted();
+    if (image) {
+      const box = await driver.create(input, image.current);
+      try {
+        signal?.throwIfAborted();
+        await prepareMaynard(box, image);
+        return { box, based: true };
+      } catch (error) {
+        // No credentials or project association before verification. Reconcile retries a failed delete.
+        await driver.destroy(box.id).catch((failure) => this.failed("delete invalid restore", failure, { vmId: input.key, provider }));
+        throw error;
+      }
+    }
     // Without the t3 version there is no telling which snapshot is current. Opening the VM will report the failure.
     const version = await resolveT3Version(this.settings.get("t3Version")).catch(() => null);
     signal?.throwIfAborted();
@@ -1337,7 +1353,7 @@ export class Fleet extends EventEmitter<FleetEvents> {
   /** A VM to read T3's configuration from when none is cached: any existing VM, or a new one. Concurrent callers share one. */
   any(): Promise<string> {
     const added = this.settings.get("providers");
-    const vms = this.store.vms().filter((vm) => added.includes(vm.provider) && vm.state !== "gone" && vm.sandboxId);
+    const vms = this.store.vms().filter((vm) => !vm.privateProjectId && added.includes(vm.provider) && vm.state !== "gone" && vm.sandboxId);
     const awake = vms.find((vm) => this.backend(vm.id));
     if (awake) return Promise.resolve(awake.id);
     this.bootstrapping ??= (async () => {
@@ -1490,11 +1506,12 @@ export class Fleet extends EventEmitter<FleetEvents> {
     signal?: AbortSignal,
   ): Promise<string> {
     const definition = providers[target.provider];
+    const privateRestore = maynardPointer(project, target.provider, target.size);
     const candidates = this.store
       .vms()
       .filter(
         (vm) =>
-          vm.provider === target.provider &&
+          !privateRestore && !vm.privateProjectId && vm.provider === target.provider &&
           // A VM on the user's own machine has no size to match: it is whatever the machine is.
           (definition.existingMachines || vm.size === target.size) &&
           vm.state !== "gone" &&
@@ -1511,7 +1528,7 @@ export class Fleet extends EventEmitter<FleetEvents> {
       progress(definition.existingMachines ? `Starting one of your ${definition.label} instances` : `Creating a VM on ${definition.label}`);
       try {
         // With a VM to fall back to, a failed create leaves no error card behind.
-        vmId = (await this.create({ ...target, signal, discardOnError: target.discardOnError || loads.length > 0 })).id;
+        vmId = (await this.create({ ...target, project, signal, discardOnError: target.discardOnError || loads.length > 0 })).id;
       } catch (error) {
         signal?.throwIfAborted();
         // The least loaded VM there is, busy or asleep, rather than none. A spent budget refuses every VM.
@@ -1564,12 +1581,18 @@ export class Fleet extends EventEmitter<FleetEvents> {
       return;
     }
     const release = this.lease(vmId);
-    const checkoutPath = this.reserveCheckout(vmId, project);
+    const privateProject = this.store.vm(vmId)?.privateProjectId;
+    const checkoutPath = privateProject ? maynardRoot : this.reserveCheckout(vmId, project);
     signal?.addEventListener("abort", release, { once: true });
     try {
-      progress("Cloning the repository");
-      signal?.throwIfAborted();
-      await this.clone(vmId, project, checkoutPath, signal);
+      if (privateProject) {
+        if (privateProject !== projectId) throw new Error("This VM belongs to a private project.");
+        progress("Using the prebuilt MaynardApp checkout");
+      } else {
+        progress("Cloning the repository");
+        signal?.throwIfAborted();
+        await this.clone(vmId, project, checkoutPath, signal);
+      }
       signal?.throwIfAborted();
       if (backend) {
         progress("Registering the project with T3");

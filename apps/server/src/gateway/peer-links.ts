@@ -144,6 +144,9 @@ export class PeerLinks {
       const run = { source, threadId, runId: item.runId };
       return (await preparePeerRun(this.hub, run, provider, create, signal, authorized)).id;
     }
+    const projectId = str(this.hub.vmThreads(source).find((row) => row.id === threadId)?.projectId);
+    const project = projectId ? this.hub.store.project(projectId) : undefined;
+    const linked = project?.vms.some((row) => row.vmId === source) ? project : undefined;
     const key = JSON.stringify([source, threadId, itemId]);
     const { settings, fleet, store } = this.hub;
     const reservations = settings.get("provisionedLinks");
@@ -152,7 +155,7 @@ export class PeerLinks {
     if (!target) {
       settings.set("provisionedLinks", { ...reservations, [key]: "pending" });
       try {
-        target = (await fleet.create({ discardOnError: true })).id;
+        target = (await fleet.create({ project: linked, discardOnError: true })).id;
       } finally {
         const next = settings.get("provisionedLinks");
         if (target) next[key] = target;
@@ -161,8 +164,7 @@ export class PeerLinks {
       }
     }
     signal.throwIfAborted();
-    const projectId = str(this.hub.vmThreads(source).find((row) => row.id === threadId)?.projectId);
-    if (projectId && store.project(projectId)?.vms.some((row) => row.vmId === source)) await fleet.prepareLinkedProject(target, projectId);
+    if (linked) await fleet.prepareLinkedProject(target, linked.id);
     return target;
   }
 

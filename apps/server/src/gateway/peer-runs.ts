@@ -1,5 +1,6 @@
 import { providerIds, type ProviderId } from "@vmbridge/contracts";
 import type { Hub } from "./hub.ts";
+import { maynardPointer } from "../vm/maynard.ts";
 import { githubName } from "./repos.ts";
 import { str, type Wire } from "./types.ts";
 
@@ -51,11 +52,13 @@ export async function preparePeerRun(
   let target = reservations[key];
   if (target === "pending") throw new Error("This run is already preparing its machine.");
   const projectId = run.externalProject ?? str(hub.vmThreads(source).find((row) => row.id === threadId)?.projectId);
-  const project = projectId ? store.project(projectId) : undefined;
+  const project = projectId ? store.project(projectId) ?? undefined : undefined;
   if (run.externalProject && !project) throw new Error("Choose a registered repository.");
   if (!target) {
     if (!provider) throw new Error("Prepare a machine for this run first.");
-    const candidates = store.vms().filter((vm) => vm.id !== source && vm.provider === provider && (!run.vmId || vm.id === run.vmId) &&
+    const candidates = store.vms().filter((vm) =>
+      (vm.privateProjectId ? vm.privateProjectId === project?.id : !maynardPointer(project, provider, vm.size)) &&
+      vm.id !== source && vm.provider === provider && (!run.vmId || vm.id === run.vmId) &&
       (vm.state === "ready" || vm.state === "sleeping") && vm.sandboxId && !fleet.leased(vm.id));
     const ranked = (id: string) => Number(project?.vms.some((row) => row.vmId === id) ?? false) * 2 + Number(!!fleet.backend(id));
     candidates.sort((a, b) => ranked(b.id) - ranked(a.id) || a.id.localeCompare(b.id));
@@ -64,7 +67,7 @@ export async function preparePeerRun(
     if (!target && !create) throw new CreationRequired("No available machine. Creating one requires confirmation and may incur charges.");
     settings.set("provisionedLinks", { ...reservations, [key]: "pending" });
     try {
-      target ??= (await fleet.create({ provider, discardOnError: true, signal })).id;
+      target ??= (await fleet.create({ provider, project, discardOnError: true, signal })).id;
     } finally {
       const next = settings.get("provisionedLinks");
       if (target) next[key] = target;
@@ -74,7 +77,7 @@ export async function preparePeerRun(
   }
   check();
   const vm = store.vm(target);
-  if (!vm || vm.state === "gone" || (run.vmId && vm.id !== run.vmId) || (provider && vm.provider !== provider)) throw new Error("The reserved machine is unavailable or uses a different provider.");
+  if (!vm || (vm.privateProjectId && vm.privateProjectId !== project?.id) || vm.state === "gone" || (run.vmId && vm.id !== run.vmId) || (provider && vm.provider !== provider)) throw new Error("The reserved machine is unavailable or uses a different provider.");
   const release = fleet.lease(target);
   try {
     await fleet.ensure(target);

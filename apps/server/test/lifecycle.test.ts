@@ -2632,3 +2632,90 @@ describe("automations", () => {
     expect(events).toEqual(["create", "wake", "sleep", "wake", "sleep"]);
   });
 });
+
+describe("private MaynardApp restores", () => {
+  const name = "VMBRIDGE_MAYNARD_IMAGE_STATE";
+  const previous = process.env[name];
+  const fetchBefore = globalThis.fetch;
+  const revision = "a".repeat(40);
+  const app = { id: "private", url: "https://github.com/ArborealMgmt/MaynardApp.git", branch: "main", title: "MaynardApp", createdAt: 1 };
+
+  beforeEach(() => {
+    const temp = mkdtempSync(join(tmpdir(), "maynard-image-"));
+    temps.push(temp);
+    process.env[name] = join(temp, "images.json");
+    writeFileSync(process.env[name]!, JSON.stringify({ current: "nightly1", revision }));
+    globalThis.fetch = (async (url, init) => {
+      if (String(url) === "https://api.github.com/repos/ArborealMgmt/MaynardApp/git/commits/" + revision) {
+        return Response.json({ sha: revision }, { status: new Headers(init?.headers).get("authorization") === "Bearer allowed" ? 200 : 403 });
+      }
+      return fetchBefore(url, init);
+    }) as typeof fetch;
+  });
+
+  afterEach(() => {
+    if (previous === undefined) delete process.env[name];
+    else process.env[name] = previous;
+    globalThis.fetch = fetchBefore;
+  });
+
+  function field() {
+    const context = setup();
+    context.settings.set("providers", ["agent37"]);
+    context.settings.set("defaultProvider", "agent37");
+    context.secrets.set("github.token", "allowed");
+    context.store.insertProject(app);
+    return context;
+  }
+
+  test("bypasses stock VMs, records the existing checkout, and isolates it after restart", async () => {
+    const { store, fleet, driver, calls, newFleet } = field();
+    store.insertVm({ id: "stock", provider: "agent37", name: "stock", state: "sleeping", size: "4x8", createdAt: 0 });
+    store.updateVm("stock", { sandboxId: "generic" });
+    const snapshots: (string | undefined)[] = [];
+    const create = driver.create;
+    driver.create = async (_input?: unknown, from?: string) => { snapshots.push(from); return create(); };
+    const id = await fleet.place(app.id);
+    expect(id).not.toBe("stock");
+    expect(store.project(app.id)?.vms[0]?.checkoutPath).toBe("/home/node/MaynardApp");
+    expect(calls.some(command => command.includes("verify.sh") && command.includes(revision))).toBe(true);
+    expect(calls.some(command => command.includes("git clone"))).toBe(false);
+    expect(store.vm(id)?.privateProjectId).toBe(app.id);
+    expect(store.base("agent37", "4x8")).toBeNull();
+    expect(await fleet.place(app.id)).toBe(id);
+    store.insertProject({ ...app, id: "other", url: "https://github.com/example/MaynardApp.git" });
+    expect(() => store.addProjectVm("other", id)).toThrow("private project");
+    expect(await newFleet().place("other")).toBe("stock");
+    writeFileSync(process.env[name]!, JSON.stringify({ current: "nightly2", revision }));
+    store.insertProject({ ...app, id: "second" });
+    await fleet.place("second");
+    expect(snapshots).toEqual(["nightly1", "nightly2"]);
+  });
+
+  test("no billable create on an invalid pointer or missing repository access", async () => {
+    const { fleet, secrets, events } = field();
+    secrets.set("github.token", "denied");
+    await expect(fleet.place(app.id)).rejects.toThrow("verify access");
+    secrets.set("github.token", null);
+    await expect(fleet.place(app.id)).rejects.toThrow("Connect GitHub");
+    secrets.set("github.token", "allowed");
+    writeFileSync(process.env[name]!, JSON.stringify({ current: "nightly1", revision: "invalid" }));
+    await expect(fleet.place(app.id)).rejects.toThrow("image record");
+    expect(events).toEqual([]);
+  });
+
+  test("a failed verification destroys the restore without writing sign-ins or cloning", async () => {
+    const { box, fleet, events } = field();
+    Object.assign(box, { run: async () => failed });
+    await expect(fleet.place(app.id)).rejects.toThrow("Checking the MaynardApp checkout");
+    expect(events).toEqual(["create", "destroy sb1"]);
+  });
+
+  test("another branch uses normal cloning", async () => {
+    const { store, fleet, calls } = field();
+    store.insertProject({ ...app, id: "feature", branch: "feature" });
+    const id = await fleet.place("feature");
+    expect(store.vm(id)?.privateProjectId).toBeNull();
+    expect(calls.some(command => command.includes("git clone"))).toBe(true);
+  });
+});

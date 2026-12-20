@@ -5,6 +5,7 @@ import { Encryption, EncryptionKeyError } from "./encryption.ts";
 import type { Plaintext } from "./settings.ts";
 
 export interface VmRow {
+  privateProjectId?: string | null;
   id: string;
   provider: ProviderId;
   sandboxId: string | null;
@@ -71,7 +72,7 @@ export interface OpenCodeWorktreeRow {
 /** The VM a project's root path and new automations go to. */
 export const primaryVm = (project: ProjectRow): ProjectVm | undefined => project.vms[0];
 
-const vmColumns = `id, provider, sandbox_id AS sandboxId, name, size, state, error, t3_token AS t3Token, opencode_password AS opencodePassword,
+const vmColumns = `id, private_project_id AS privateProjectId, provider, sandbox_id AS sandboxId, name, size, state, error, t3_token AS t3Token, opencode_password AS opencodePassword,
   t3_version AS t3Version, t3_credentials AS t3Credentials, skills, checkpoint, created_at AS createdAt, last_activity_at AS lastActivityAt,
   last_connected_at AS lastConnectedAt, last_slept_at AS lastSleptAt, machine, running_hourly AS runningHourly, asleep_hourly AS asleepHourly,
   spot_capacity AS spotCapacity`;
@@ -245,10 +246,10 @@ export class Store extends EventEmitter<{ openCodeRevoked: [projectId: string] }
     ];
   }
 
-  insertVm(vm: Pick<VmRow, "id" | "provider" | "name" | "size" | "state" | "createdAt">) {
+  insertVm(vm: Pick<VmRow, "privateProjectId" | "id" | "provider" | "name" | "size" | "state" | "createdAt">) {
     this.db.run(
-      "INSERT INTO vms (id, provider, name, size, state, created_at) VALUES (?, ?, ?, ?, ?, ?)",
-      vm.id, vm.provider, vm.name, vm.size, vm.state, vm.createdAt,
+      "INSERT INTO vms (id, provider, name, size, state, created_at, private_project_id) VALUES (?, ?, ?, ?, ?, ?, ?)",
+      vm.id, vm.provider, vm.name, vm.size, vm.state, vm.createdAt, vm.privateProjectId ?? null,
     );
   }
 
@@ -429,6 +430,8 @@ export class Store extends EventEmitter<{ openCodeRevoked: [projectId: string] }
 
   /** Adds a VM to a project, after its existing ones. */
   addProjectVm(projectId: string, vmId: string) {
+    const owner = this.db.one<{ owner: string | null }>("SELECT private_project_id AS owner FROM vms WHERE id = ?", vmId)?.owner;
+    if (owner && owner !== projectId) throw new Error("This VM belongs to a private project.");
     this.db.run("INSERT OR IGNORE INTO project_vms (project_id, vm_id, added_at) VALUES (?, ?, ?)", projectId, vmId, Date.now());
     this.projectCache = null;
   }
