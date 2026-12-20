@@ -9,6 +9,7 @@ import type { VmLoad } from "../placement.ts";
 import type { Settings } from "../settings.ts";
 import { sleep } from "../runtime.ts";
 import { publishedCheckout } from "../vm/archive.ts";
+import { wantsDev } from "../vm/maynard-dev.ts";
 import { maynardPointer, maynardRoot } from "../vm/maynard.ts";
 import { primaryVm, type ProjectRow, type Store, type VmRow } from "../store.ts";
 import type { Traffic } from "../traffic.ts";
@@ -1469,7 +1470,7 @@ export class Hub extends EventEmitter<HubEvents> {
     if (projects.length > 1 || vms.size > 1) throw new Error("This request mixes projects from different VMs.");
     const [project] = projects;
     const launching = tag === "orchestration.launchThread";
-    const bootstrap = payload.bootstrap as { createThread?: Wire } | undefined;
+    const bootstrap = payload.bootstrap as { createThread?: Wire; createWorktree?: Wire } | undefined;
     const creating = tag === "orchestration.dispatchCommand" &&
       (payload.type === "thread.create" || (payload.type === "thread.turn.start" && bootstrap?.createThread?.projectId));
     const privateLaunch = project && (launching || creating) && !payload.parentThreadId && !payload.sourceThreadId && this.usesPrivateCheckout(project);
@@ -1503,7 +1504,16 @@ export class Hub extends EventEmitter<HubEvents> {
         if (privateLaunch) {
           const id = threadId ?? str(payload.threadId);
           if (!id) throw new Error("A new MaynardApp thread needs a thread ID.");
-          const placed = await this.fleet.placePrivateThread(project.id, { threadId: id, commandId, fingerprint, signal, progress: report });
+          const initial = payload.initialMessage as Wire | undefined;
+          const strategy = (payload.workspaceStrategy ?? initial?.workspaceStrategy) as Wire | undefined;
+          const prompt = launching || payload.type === "thread.create" ? initial : payload.message;
+          const placed = await this.fleet.placePrivateThread(project.id, {
+            threadId: id, commandId, fingerprint, signal, progress: report,
+            startDev: (!strategy || (strategy.type === "root" && (!strategy.branch || strategy.branch === "main"))) &&
+              !bootstrap?.createWorktree && !bootstrap?.createThread?.worktreePath && !payload.worktreePath &&
+              !initial?.senderThreadId && !initial?.scheduledTaskId && !payload.reuseExistingThread &&
+              payload.interactionMode !== "plan" && bootstrap?.createThread?.interactionMode !== "plan" && wantsDev(prompt),
+          });
           vmId = placed.vmId;
           threadId = placed.threadId;
           reserve(threadId, vmId);

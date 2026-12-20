@@ -1,4 +1,6 @@
-import { installMaynardDev, privateSkills } from "./vm/maynard-dev.ts";
+import { installMcp } from "./bun/maynard-mcp.ts";
+import { installBrowser } from "./vm/maynard-browser.ts";
+import { installMaynardDev, privateSkills, startMaynardDev } from "./vm/maynard-dev.ts";
 import { configurePools, poolCredentials, poolKey, usesPools } from "./vm/pools.ts";
 import { randomBytes } from "node:crypto";
 import { EventEmitter } from "node:events";
@@ -173,6 +175,7 @@ interface PlacementOptions {
  */
 export class Fleet extends EventEmitter<FleetEvents> {
   private readonly backends = new Map<string, Backend>();
+  private readonly maynardChannels = new Map<string, AbortController>();
   private readonly boxes = new Map<string, Box>();
   /**
    * VMs running and prepared (sign-ins, tools and skills in place), whether or not T3 answers yet. OpenCode needs only
@@ -264,6 +267,7 @@ export class Fleet extends EventEmitter<FleetEvents> {
   ) {
     super();
     this.on("offline", (vmId) => this.opencodes.delete(vmId));
+    this.on("offline", (vmId) => this.maynardChannels.get(vmId)?.abort());
     this.bases = new Bases(
       store,
       (provider) => this.driver(provider),
@@ -773,10 +777,15 @@ export class Fleet extends EventEmitter<FleetEvents> {
     // Woken for OpenCode on a VM it ran on before, so its files and sign-ins are there: it starts beside the preparing.
     const early = this.openCodeWakes.has(vm.id) && vm.opencodePassword && !this.opencodes.has(vm.id) ? this.openCodeFlight(vm.id, () => {}, box) : undefined;
     // A preview failure must not let cleanup race a command still writing to the VM.
+    // A previous image can need the browser libraries. Overlap that with T3 setup,
+    // and let a failed download leave the terminal and phone relay usable.
+    const browser = vm.privateProjectId && vm.provider === "agent37" && version === "0.1.17"
+      ? installBrowser(box).catch(() => this.failed("prepare T3 Preview", new Error("Browser setup failed"), { vmId: vm.id, provider: vm.provider }))
+      : undefined;
     const preparing = prepareVm(box, version, credentials, fingerprint, signal, t3Readiness());
     const previewing = box.preview(t3Port);
     previewing.catch(() => {});
-    const setup = await preparing;
+    const setup = await preparing.finally(() => browser);
     signal?.throwIfAborted();
     const preview = await previewing;
     signal?.throwIfAborted();
@@ -838,11 +847,31 @@ export class Fleet extends EventEmitter<FleetEvents> {
       watch.lap("open T3 socket");
       this.emit("wakeDetail", vm.id, "Reading T3's settings");
       if (credentials.poolKey) await configurePools(backend, credentials.poolKey, vm.t3Credentials !== fingerprint);
-      if (vm.privateProjectId) await installMaynardDev(box);
+      if (vm.privateProjectId) await installMaynardDev(box, process.env.VMBRIDGE_MAYNARD_PHONE_ORIGIN ? `${process.env.VMBRIDGE_MAYNARD_PHONE_ORIGIN}/_maynard/${vm.id}` : undefined);
+      const oid = process.env.VMBRIDGE_MAYNARD_MCP_OID;
+      const projectId = vm.privateProjectId;
+      if (oid && projectId && process.env.VMBRIDGE_MAYNARD_MCP_HELPER &&
+          maynardPointer(this.store.project(projectId) ?? undefined, vm.provider, vm.size)) {
+        this.maynardChannels.get(vm.id)?.abort();
+        const lifetime = new AbortController();
+        this.maynardChannels.set(vm.id, lifetime);
+        lifetime.signal.addEventListener("abort", () => this.maynardChannels.delete(vm.id), { once: true });
+        await installMcp(box, backend, oid, lifetime, () => {
+          const current = this.store.vm(vm.id);
+          const project = this.store.project(projectId);
+          return current?.privateProjectId === projectId && current.state !== "gone" &&
+            Boolean(maynardPointer(project ?? undefined, current.provider, current.size)) &&
+            Boolean(project?.vms.some(entry => entry.vmId === vm.id && entry.checkoutPath === maynardRoot));
+        }).catch(() => {
+          lifetime.abort();
+          this.failed("prepare Maynard MCP", new Error("Maynard connector setup failed"), { vmId: vm.id, provider: vm.provider });
+        });
+      }
       this.store.updateVm(vm.id, { t3Token: server.token, t3Version: version, t3Credentials: server.credentials, lastConnectedAt: Date.now() });
       await this.onConnect(vm.id, backend);
       watch.lap("read T3 config");
     } catch (error) {
+      this.maynardChannels.get(vm.id)?.abort();
       await backend.close();
       throw error;
     }
@@ -1506,6 +1535,7 @@ export class Fleet extends EventEmitter<FleetEvents> {
 
   /** A private T3 launch never falls back to a shared checkout, even after a failed restore. */
   async placePrivateThread(projectId: string, request: {
+    startDev?: boolean;
     threadId: string;
     commandId?: string;
     fingerprint: string;
@@ -1533,6 +1563,12 @@ export class Fleet extends EventEmitter<FleetEvents> {
       progress("Restoring a fresh MaynardApp sandbox");
       const vm = await this.create({ provider: "agent37", size: "4x8", project, signal, discardOnError: true });
       try {
+        signal.throwIfAborted();
+        const box = this.boxes.get(vm.id);
+        if (request.startDev && box && process.env.VMBRIDGE_MAYNARD_NEON_KEY_FILE) {
+          progress("Starting MaynardApp dev while T3 connects");
+          await startMaynardDev(box).catch(() => progress("Start dev with pnpm dev after T3 connects"));
+        }
         await this.setUp(vm.id, projectId, progress, { signal });
         signal.throwIfAborted();
         // Publish both routes before unlocking, including for retries with a generated thread ID.
@@ -2085,6 +2121,7 @@ printf '%s' "$base"`,
 
   close() {
     this.closed = true;
+    for (const channel of this.maynardChannels.values()) channel.abort();
     for (const backend of this.backends.values()) backend.close();
     this.backends.clear();
   }

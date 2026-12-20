@@ -2774,6 +2774,33 @@ describe("private MaynardApp restores", () => {
     });
   }
 
+  test("only explicit dev launches in a fresh root start once before T3", async () => {
+    const { hub, calls } = privateHub();
+    const key = "VMBRIDGE_MAYNARD_NEON_KEY_FILE";
+    const previous = process.env[key];
+    process.env[key] = process.env[name];
+    try {
+      const tag = "orchestration.launchThread";
+      const launch = { projectId: app.id, commandId: "start", initialMessage: { text: "open a dev server", attachments: [] } };
+      await Promise.all([hub.prepare(tag, launch, true), hub.prepare(tag, launch, true)]);
+      const starts = () => calls.filter(command => command.includes("nohup setsid flock"));
+      expect(starts()).toHaveLength(1);
+      expect(calls.indexOf(starts()[0]!)).toBeLessThan(calls.indexOf("start"));
+      await hub.prepare(tag, { ...launch, commandId: "work", workspaceStrategy: { type: "worktree", baseRef: "main" } }, true);
+      await hub.prepare(tag, { ...launch, commandId: "plan", interactionMode: "plan" }, true);
+      await hub.prepare(tag, { ...launch, commandId: "other", initialMessage: { text: "review the dev server" } }, true);
+      expect(starts()).toHaveLength(1);
+      await hub.prepare("orchestration.dispatchCommand", {
+        type: "thread.turn.start", threadId: "boot", message: "pnpm dev", bootstrap: { createThread: { projectId: app.id } },
+      }, true);
+      expect(starts()).toHaveLength(2);
+    } finally {
+      if (previous === undefined) delete process.env[key];
+      else process.env[key] = previous;
+      hub.close();
+    }
+  });
+
   test("fresh private roots and worktrees, durable routing and concurrent command retries", async () => {
     const { hub, store, fleet, settings, traffic } = privateHub();
     const tag = "orchestration.launchThread";

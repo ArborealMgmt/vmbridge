@@ -3,7 +3,7 @@ import type { ProviderId, VmSize } from "@vmbridge/contracts";
 import { githubHeaders } from "../github.ts";
 import type { Box } from "../providers/index.ts";
 import type { ProjectRow } from "../store.ts";
-import { check } from "./runtime.ts";
+import { check, quote } from "./runtime.ts";
 
 export const maynardRoot = "/home/node/MaynardApp";
 const remote = "https://github.com/ArborealMgmt/MaynardApp.git";
@@ -53,6 +53,17 @@ maynard git switch main
 maynard git branch --set-upstream-to=origin/main main
 git config --global --add safe.directory ${maynardRoot}
 git -C ${maynardRoot} status --porcelain`, "Checking the MaynardApp checkout", 180_000);
+
+  // Only on verified fresh restores, before parallel dev can create the default files.
+  const email = process.env.VMBRIDGE_MAYNARD_DEV_EMAIL;
+  if (email) {
+    if (!/^[a-z0-9._+-]+@[a-z0-9.-]+\.[a-z]{2,}$/i.test(email)) throw Error("Invalid development staff email");
+    const configure = `const fs = require("node:fs");
+const source = fs.readFileSync(".env.development.example", "utf8");
+if (source.match(/^DEFAULT_STAFF_EMAIL=/gm)?.length !== 1) throw Error("Missing development staff setting");
+fs.writeFileSync(".env.development", source.replace(/^DEFAULT_STAFF_EMAIL=.*$/m, "DEFAULT_STAFF_EMAIL=" + process.argv[1]), { flag: "wx", mode: 0o600 });`;
+    await check(box, `maynard node -e ${quote(configure)} ${quote(email)}`, "Setting development staff identity");
+  }
 
   const file = process.env.VMBRIDGE_MAYNARD_NEON_KEY_FILE;
   if (!file) return;

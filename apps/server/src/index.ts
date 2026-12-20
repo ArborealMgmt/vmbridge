@@ -8,6 +8,7 @@ import { Admin } from "./admin.ts";
 import { Clients } from "./auth/clients.ts";
 import { DashboardAuth } from "./auth/dashboard.ts";
 import { importAuthFiles } from "./bun/auth-files.ts";
+import { serveMaynard } from "./bun/maynard-phone.ts";
 import { PrivatePeers } from "./bun/peer-routes.ts";
 import { bunMachine } from "./bun/machine.ts";
 import { openDashboard } from "./bun/dashboard.ts";
@@ -165,6 +166,7 @@ export async function start(options: StartOptions = {}) {
     },
   });
   const { settings, key: encryptionKey, secrets, traffic, skills, fleet, boat, stats, openCodeSessions, usage, budget, hub, gateway, opencode, auth, watch } = bridge;
+  serveMaynard(hub);
   if (process.platform === "darwin") fleet.on("notice", notifyMac);
   // Defined before the server starts listening; its listener only opens once the tunnel is on.
   let tunnel: CloudflareTunnel;

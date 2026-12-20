@@ -28,8 +28,8 @@ export function poolCredentials(key: string) {
   return { poolKey: key, anthropicAuthToken: key, anthropicBaseUrl: gateway };
 }
 
-// Runs after restore only. Preserve trust, MCP and other user settings. Refuse conflicting providers.
-export const poolSetup = `(
+// Credential-free. Also used while building the private image.
+export const installAgy = `(
 set -eu
 if [ "$(${agy} --version 2>/dev/null || true)" != 1.5.30 ]; then
   tmp=$(mktemp -d)
@@ -40,6 +40,12 @@ if [ "$(${agy} --version 2>/dev/null || true)" != 1.5.30 ]; then
   install -D -m 0755 "$tmp/antigravity" ${agy}
   test "$(${agy} --version)" = 1.5.30
 fi
+) >&2`;
+
+// Preserve user settings on connect. Older images still need the installer.
+export const poolSetup = `(
+set -eu
+${installAgy}
 python3 -I -B - <<'POOL_CONFIG'
 import json, os, pathlib, tempfile, tomllib
 agy_settings = pathlib.Path.home() / ".gemini/antigravity-cli/settings.json"

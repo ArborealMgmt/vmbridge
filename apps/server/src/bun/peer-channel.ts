@@ -29,7 +29,7 @@ interface Message extends Reply {
 
 export type PeerFetch = (path: string, method: string, headers: Headers, body: string | ArrayBuffer | undefined, signal: AbortSignal) => Promise<Response>;
 
-type Endpoint = { port: number; receive(request: Request): Promise<Response> } | { environmentId: string };
+type Endpoint = { port: number; privateSocket?: boolean; receive(request: Request): Promise<Response> } | { environmentId: string } | { maynard: true };
 
 const unavailable = () => new Error("The private VM channel is unavailable.");
 
@@ -40,7 +40,7 @@ export async function peerChannel(box: Box, backend: Backend, endpoint: Endpoint
   const proof = newToken();
   const { signal } = lifetime;
   const source = "port" in endpoint ? endpoint : undefined;
-  const program = peerProgram(secret, proof, source?.port ?? 0, "environmentId" in endpoint ? endpoint.environmentId : "");
+  const program = peerProgram(secret, proof, source?.port ?? 0, "environmentId" in endpoint ? endpoint.environmentId : "", "maynard" in endpoint, source?.privateSocket);
   const port = Number(await runProgram(box, program, "Starting a private channel", 15_000).catch(() => ""));
   if (signal.aborted || !Number.isInteger(port) || port < 1 || port > 65535) throw unavailable();
   const socket = await backend.media(previewTunnelPath, new URLSearchParams({ port: String(port) })).catch(() => { throw unavailable(); });
@@ -156,7 +156,7 @@ export async function peerChannel(box: Box, backend: Backend, endpoint: Endpoint
   await ready.promise;
   return async (path, method, headers, body, abort) => {
     if (source || signal.aborted || abort.aborted || replies.size >= 64) throw unavailable();
-    const upload = isBundleUpload(method, path, headers);
+    const upload = !("maynard" in endpoint) && isBundleUpload(method, path, headers);
     const size = typeof body === "string" ? Buffer.byteLength(body) : body?.byteLength ?? 0;
     if (size > (upload ? maxUploadBytes : peerRequestBytes)) return new Response(null, { status: 413 });
     const payload = typeof body === "string" ? Buffer.from(body) : body && Buffer.from(body);
