@@ -1,3 +1,4 @@
+import { poolSetup } from "./pools.ts";
 import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import type { AgentSecrets } from "../agent-auth/profiles.ts";
@@ -43,6 +44,7 @@ const startedCredentialsPath = `${t3DataDir}/credentials`;
 
 /** Credentials VM Bridge passes into a VM. Agents and git use only these, never the provider's. */
 export interface VmCredentials extends AgentSecrets {
+  poolKey?: string;
   github?: { token: string; login: string; name: string; email: string };
   /** Environment variables set in the dashboard. Absent rather than empty, so having none leaves the fingerprint as it was. */
   env?: Record<string, string>;
@@ -151,6 +153,7 @@ function envFile(credentials: VmCredentials, fingerprint: string) {
   // Single quotes keep every value exact, newlines and `$` included. An empty one is still set. A name saved before it
   // was reserved is left out: one that bash refuses would stop setup on every VM.
   for (const [name, value] of Object.entries(credentials.env ?? {})) if (!envNameProblem(name)) lines.push(`export ${name}=${quote(value)}`);
+  if (credentials.poolKey) lines.push(`export CLIPROXY_VM_KEY=${quote(credentials.poolKey)}`);
   return `${lines.join("\n")}\n`;
 }
 
@@ -538,6 +541,7 @@ export async function prepareVm(
     `  ${installOpenCode}`,
     `  node -e ${quote(enableOpenCodeScript)} ${t3SettingsPath}`,
     "fi",
+    ...(credentials.poolKey ? [poolSetup] : []),
     ...(tools ? [screenToolsSetup(tools)] : []),
   ];
   if (credentials.codexAuthJson) {

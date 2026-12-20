@@ -37,11 +37,12 @@ export type AgentReport = Wire & { instanceId: string; driver: string; displayNa
 export function presentAgent(provider: ProviderEntry, preference: ProviderPreference | undefined, badge: string): AgentReport {
   const enabled = provider.enabled === true && preference?.enabled !== false;
   const auth = (provider.auth ?? {}) as Wire;
+  const pooled = ["Codex Pool", "Claude Pool", "Antigravity Pool"].includes(String(provider.displayName)) && badge === "Agent37";
   const authenticated = auth.status === "authenticated";
   const report: AgentReport = {
     instanceId: provider.instanceId,
     driver: provider.driver,
-    displayName: preference?.displayName ?? agentName(provider.driver),
+    displayName: preference?.displayName ?? (pooled ? String(provider.displayName) : agentName(provider.driver)),
     badgeLabel: badge,
     enabled,
     installed: provider.installed === true,
@@ -60,7 +61,9 @@ export function presentAgent(provider: ProviderEntry, preference: ProviderPrefer
   if (enabled) for (const field of forwarded) if (provider[field] !== undefined) report[field] = provider[field];
   if (preference?.enabled === false) report.message = "Switched off for new sessions in VM Bridge.";
   else if (!enabled) report.message = "This agent is not available on the VM.";
-  else if (!authenticated) report.message = "Add this agent's sign-in in the VM Bridge dashboard.";
+  else if (pooled) {
+    if (report.status !== "ready") report.message = "Waiting for the Agent37 model pool. Refresh providers to check again.";
+  } else if (!authenticated) report.message = "Add this agent's sign-in in the VM Bridge dashboard.";
   else if (report.status !== "ready") report.message = "The VM reported a problem with this agent.";
   return report;
 }
