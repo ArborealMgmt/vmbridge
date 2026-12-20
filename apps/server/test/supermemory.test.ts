@@ -14,14 +14,15 @@ test("verify a personal key before provisioning, rotate on wake and suppress gue
     VMBRIDGE_MAYNARD_MEMORY_NAMESPACE: "dev_test" };
   const sent: string[] = [];
   let ok = true;
-  const box = { provider: "agent37", run: async (cmd: string) => {
+  const box = { provider: "agent37", run: async (cmd: string, options?: { stdin?: string }) => {
     for (const value of ["sm_first", "sm_second"]) {
+      expect(options?.stdin ?? "").not.toContain(value);
       expect(cmd).not.toContain(value);
       expect(cmd).not.toContain(Buffer.from(value).toString("base64"));
     }
     const local = cmd.replaceAll("/workspace/.vmbridge/node/bin/node", "node")
-      .replaceAll("/run/vmbridge-memory-", dir + "/guest-");
-    const result = spawnSync("bash", ["-c", local], { encoding: "utf8" });
+      .replaceAll("/run/vmbridge-input-", dir + "/guest-");
+    const result = spawnSync("bash", ["-c", local], { encoding: "utf8", input: options?.stdin });
     if (cmd.includes("apply bridge")) {
       sent.push(result.stdout);
       return { ok: ok && result.status === 0, stderr: sent.at(-1) };

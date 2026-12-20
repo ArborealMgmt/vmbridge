@@ -1,3 +1,4 @@
+import { installAzure } from "./vm/azure.ts";
 import { installMemory } from "./vm/supermemory.ts";
 import { installMcp } from "./bun/maynard-mcp.ts";
 import { installBrowser } from "./vm/maynard-browser.ts";
@@ -852,9 +853,11 @@ export class Fleet extends EventEmitter<FleetEvents> {
       const oid = process.env.VMBRIDGE_MAYNARD_MCP_OID;
       const projectId = vm.privateProjectId;
       if (projectId && maynardPointer(this.store.project(projectId) ?? undefined, vm.provider, vm.size)) {
-        await installMemory(box).catch(() => {
+        await Promise.all([installAzure(box).catch(() => {
+          this.failed("prepare Azure", new Error("Development Azure login unavailable"), { vmId: vm.id, provider: vm.provider });
+        }), installMemory(box).catch(() => {
           this.failed("prepare Supermemory", new Error("Personal memory unavailable"), { vmId: vm.id, provider: vm.provider });
-        });
+        })]);
       }
       if (oid && projectId && process.env.VMBRIDGE_MAYNARD_MCP_HELPER &&
           maynardPointer(this.store.project(projectId) ?? undefined, vm.provider, vm.size)) {
