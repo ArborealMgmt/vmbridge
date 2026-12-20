@@ -1504,10 +1504,15 @@ export class Hub extends EventEmitter<HubEvents> {
         if (privateLaunch) {
           const id = threadId ?? str(payload.threadId);
           if (!id) throw new Error("A new MaynardApp thread needs a thread ID.");
+          const initial = payload.initialMessage as Wire | undefined;
+          const strategy = (payload.workspaceStrategy ?? initial?.workspaceStrategy) as Wire | undefined;
+          const prompt = launching || payload.type === "thread.create" ? initial : payload.message;
           const placed = await this.fleet.placePrivateThread(project.id, {
             threadId: id, commandId, fingerprint, signal, progress: report,
-            startDev: (inCheckout || !payload.workspaceStrategy) && !bootstrap?.createWorktree && !bootstrap?.createThread?.worktreePath && !payload.worktreePath &&
-              (launching || payload.type === "thread.turn.start") && payload.interactionMode !== "plan" && wantsDev(payload.message),
+            startDev: (!strategy || (strategy.type === "root" && (!strategy.branch || strategy.branch === "main"))) &&
+              !bootstrap?.createWorktree && !bootstrap?.createThread?.worktreePath && !payload.worktreePath &&
+              !initial?.senderThreadId && !initial?.scheduledTaskId && !payload.reuseExistingThread &&
+              payload.interactionMode !== "plan" && bootstrap?.createThread?.interactionMode !== "plan" && wantsDev(prompt),
           });
           vmId = placed.vmId;
           threadId = placed.threadId;

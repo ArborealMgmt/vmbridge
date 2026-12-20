@@ -2781,14 +2781,14 @@ describe("private MaynardApp restores", () => {
     process.env[key] = process.env[name];
     try {
       const tag = "orchestration.launchThread";
-      const launch = { projectId: app.id, commandId: "start", message: { text: "open a dev server" } };
+      const launch = { projectId: app.id, commandId: "start", initialMessage: { text: "open a dev server", attachments: [] } };
       await Promise.all([hub.prepare(tag, launch, true), hub.prepare(tag, launch, true)]);
       const starts = () => calls.filter(command => command.includes("nohup setsid flock"));
       expect(starts()).toHaveLength(1);
       expect(calls.indexOf(starts()[0]!)).toBeLessThan(calls.indexOf("start"));
       await hub.prepare(tag, { ...launch, commandId: "work", workspaceStrategy: { type: "worktree", baseRef: "main" } }, true);
       await hub.prepare(tag, { ...launch, commandId: "plan", interactionMode: "plan" }, true);
-      await hub.prepare(tag, { ...launch, commandId: "other", message: "review the dev server" }, true);
+      await hub.prepare(tag, { ...launch, commandId: "other", initialMessage: { text: "review the dev server" } }, true);
       expect(starts()).toHaveLength(1);
       await hub.prepare("orchestration.dispatchCommand", {
         type: "thread.turn.start", threadId: "boot", message: "pnpm dev", bootstrap: { createThread: { projectId: app.id } },
