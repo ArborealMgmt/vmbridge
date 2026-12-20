@@ -6,12 +6,12 @@ import { agent37Provider } from "../apps/server/src/providers/agent37.ts";
 import { sizeOf, type Box } from "../apps/server/src/providers/index.ts";
 import { baseSetupScript, prepareSnapshot } from "../apps/server/src/vm/bases.ts";
 import { check, t3Port } from "../apps/server/src/vm/runtime.ts";
-import { provideBranch, removeBranch } from "./agent37-maynard-neon.ts";
+import { provideBranch, removeMachineBranches } from "./agent37-maynard-neon.ts";
 
 const [action, arg, directory, source] = process.argv.slice(2);
 const keyFile = process.env.AGENT37_KEY_FILE;
 if (!keyFile || !action || !arg) {
-  throw new Error("Set AGENT37_KEY_FILE. Use build recipe.sh script-directory source.pack, restore/remove-image snapshot-id or start/health/stop/discard sandbox-id (discard sandbox-id keep-branch skips Neon cleanup).");
+  throw new Error("Set AGENT37_KEY_FILE. Use build recipe.sh script-directory source.pack, restore snapshot-id [provided], remove-image snapshot-id or start/health/stop/discard sandbox-id (start sandbox-id [neon|provided|local]; discard sandbox-id keep-branch skips Neon cleanup).");
 }
 const driver = agent37Provider.open({ values: { apiKey: (await Bun.file(keyFile).text()).trim() } });
 const restoredLabels = { purpose: "maynard-restore" };
@@ -28,23 +28,45 @@ const app = "/home/node/MaynardApp";
 // MaynardApp's branchName(): wt-<hostname>-<sha256(worktree path)[:12]>. The host derives it from the
 // sandbox ID (the guest's hostname) and never trusts a name the guest reports, so a guest cannot
 // make the host renew, reveal or delete another sandbox's branch.
-const branchFor = (id: string) => {
-  const machine = id.toLowerCase().replace(/[^a-z0-9-]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 24) || "host";
-  return `wt-${machine}-${createHash("sha256").update(app).digest("hex").slice(0, 12)}`;
-};
+const machineFor = (id: string) => id.toLowerCase().replace(/[^a-z0-9-]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 24) || "host";
+const branchFor = (id: string) => `wt-${machineFor(id)}-${createHash("sha256").update(app).digest("hex").slice(0, 12)}`;
+
+/** The guest must name its branch as the host does, or discard would miss what the guest creates. */
+async function checkBranchName(box: Box, id: string) {
+  const name = branchFor(id);
+  const guest = (await check(box, `maynard node -p "require('./scripts/development/lib/neon-dev-db').branchName(process.cwd())"`, "Naming the Neon branch"))
+    .trim().split("\n").at(-1);
+  if (guest !== name) throw new Error(`The guest names its branch ${guest}, expected ${name}.`);
+  return name;
+}
 
 /** Creates the sandbox's Neon branch from the host and installs only its record, as the app user. */
 async function installBranch(box: Box, id: string) {
-  const name = branchFor(id);
-  // The guest must agree, or it would refuse the record; a mismatch also means a changed image.
-  const guest = (await check(box, `maynard node -p "require('./scripts/development/lib/neon-dev-db').branchName(process.cwd())"`, "Naming the Neon branch"))
-    .trim().split("\n").at(-1);
-  if (guest !== name) throw new Error(`The guest names its branch ${guest}, expected ${name}. Not provisioning.`);
-  const record = await provideBranch(name, log);
+  const record = await provideBranch(await checkBranchName(box, id), log);
   const staging = `/tmp/neon-record-${crypto.randomUUID()}.json`;
   await box.files.write(staging, JSON.stringify(record, null, 2) + "\n", { mode: 0o600 });
   await check(box, `maynard sh -c 'umask 077; mkdir -p .cache/maynard-session && cat > .cache/maynard-session/neon-dev-db.json' < ${staging}; status=$?; rm -f ${staging}; exit $status`,
     "Installing the Neon branch record");
+}
+
+/** Removes the installed key file. Processes already started keep their copy in the environment. */
+async function removeKey(box: Box) {
+  await check(box, "rm -rf /etc/maynard", "Removing the Neon key");
+}
+
+/**
+ * Installs the host's maynard-dev Neon key where the image's `maynard` wrapper loads it, so the app
+ * user's pnpm dev and db:* commands create this worktree's branch on demand. Only restored sandboxes
+ * get it, after the image checks; never a builder or a snapshot this driver captures.
+ */
+async function installKey(box: Box) {
+  const value = process.env.NEON_API_KEY?.trim();
+  if (!value) return false;
+  const staging = `/tmp/neon-key-${crypto.randomUUID()}`;
+  await box.files.write(staging, value + "\n", { mode: 0o600 });
+  await check(box, `install -d -o root -g node -m 750 /etc/maynard && install -o root -g node -m 640 ${staging} /etc/maynard/neon-api-key; status=$?; rm -f ${staging}; exit $status`,
+    "Installing the Neon key");
+  return true;
 }
 
 async function upload(box: Box, bytes: Uint8Array) {
@@ -108,11 +130,18 @@ if (action === "build") {
     await driver.destroy(box.id);
   }
 } else if (action === "restore") {
+  if (directory !== undefined && directory !== "provided") throw new Error(`Unknown restore mode ${directory}; omit it or use provided.`);
   const box = await driver.create({ ...input, labels: restoredLabels }, arg);
   log(`Restore ${box.id}`);
   try {
     await verify(box);
-    log(`Verified. Start with: bun scripts/agent37-maynard.ts start ${box.id}`);
+    await checkBranchName(box, box.id);
+    // `restore <snapshot> provided` keeps the key on the host for `start <id> provided`.
+    if (directory === "provided") log("Verified. No Neon key installed; start it with provided or local.");
+    else log(await installKey(box)
+      ? "Verified. Installed the Neon key; the sandbox creates its own branch when dev or db:* first needs one."
+      : "Verified. No NEON_API_KEY on the host, so the sandbox has no Neon key yet; start installs it.");
+    log(`Start dev with: bun scripts/agent37-maynard.ts start ${box.id}`);
   } catch (error) {
     await driver.destroy(box.id);
     throw error;
@@ -126,18 +155,30 @@ if (action === "build") {
     // Delete the branch (a copy of production data) before the sandbox. Without NEON_API_KEY or on a
     // Neon error, keep the sandbox unless the operator passes keep-branch; the branch then expires in two days.
     try {
-      await removeBranch(branchFor(arg), log);
+      await removeMachineBranches(machineFor(arg), log);
     } catch (error) {
       if (directory !== "keep-branch") throw new Error(`${(error as Error).message} Sandbox kept; retry, or pass keep-branch to discard it anyway.`);
       log(`Neon branch not removed (${(error as Error).message}); it expires on its own.`);
     }
     await driver.destroy(arg);
+    // The guest may have recreated one in between (a dev retry or db:* in flight). Best effort.
+    await removeMachineBranches(machineFor(arg), log).catch(error => log(`Second Neon sweep failed (${(error as Error).message}); any branch expires on its own.`));
   } else {
     const box = await driver.connect(arg);
     if (action === "start") {
-      // `start <id> local` keeps the seeded local PostgreSQL; the default is a Neon branch.
-      const mode = directory === "local" ? "local" : "neon";
-      if (mode === "neon") await installBranch(box, arg);
+      // Default: the sandbox's own Neon key creates or renews its branch. `provided` creates the branch from
+      // the host and installs only its record. `local` keeps the seeded local PostgreSQL.
+      const mode = directory ?? "neon";
+      if (!["neon", "provided", "local"].includes(mode)) throw new Error(`Unknown start mode ${mode}; use neon, provided or local.`);
+      if (mode === "provided") {
+        if (!process.env.NEON_API_KEY?.trim()) throw new Error("Set NEON_API_KEY on the host; provided mode creates the branch from the host.");
+        await removeKey(box);
+        await installBranch(box, arg);
+      }
+      if (mode === "neon" && !(await installKey(box))) {
+        const present = await check(box, "test -s /etc/maynard/neon-api-key && echo yes || echo no", "Checking for a Neon key");
+        if (present.trim() !== "yes") throw new Error("Set NEON_API_KEY on the host to install the sandbox's Neon key, or start with provided or local.");
+      }
       await check(box, `umask 077; nohup setsid maynard bash ${path}/local.sh ${mode} >/var/log/maynard-dev.log 2>&1 </dev/null &`, "Launching dev");
       log("Launch requested. Check readiness with health. Guest log is /var/log/maynard-dev.log.");
     } else if (action === "stop") {
