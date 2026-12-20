@@ -1,3 +1,4 @@
+import { configurePools, poolCredentials, poolKey, usesPools } from "./vm/pools.ts";
 import { randomBytes } from "node:crypto";
 import { EventEmitter } from "node:events";
 import { SandboxError, type Preview } from "@opencoredev/sandbox-sdk";
@@ -759,7 +760,7 @@ export class Fleet extends EventEmitter<FleetEvents> {
     }
     // Codex on this VM may have refreshed its own tokens while VM Bridge could not reach it. Refreshing here with the
     // refresh token that retired would fail, so take the VM's first. Otherwise `prepareVm` keeps the newer file.
-    if (this.agents.codexDue()) {
+    if (!usesPools(vm.provider) && this.agents.codexDue()) {
       const codexAuth = await readCodexAuth(box);
       if (codexAuth) await this.agents.adoptCodex(codexAuth, vm.id);
       watch.lap("read Codex sign-in");
@@ -835,6 +836,7 @@ export class Fleet extends EventEmitter<FleetEvents> {
       }
       watch.lap("open T3 socket");
       this.emit("wakeDetail", vm.id, "Reading T3's settings");
+      if (credentials.poolKey) await configurePools(backend, credentials.poolKey, vm.t3Credentials !== fingerprint);
       this.store.updateVm(vm.id, { t3Token: server.token, t3Version: version, t3Credentials: server.credentials, lastConnectedAt: Date.now() });
       await this.onConnect(vm.id, backend);
       watch.lap("read T3 config");
@@ -902,6 +904,7 @@ export class Fleet extends EventEmitter<FleetEvents> {
     });
     // A VM's Codex may have refreshed its tokens since VM Bridge last saw them. Keep the newest before overwriting.
     for (const { vmId, box } of awake) {
+      if (usesPools(box.provider)) continue;
       const current = await readCodexAuth(box);
       if (current) await this.agents.adoptCodex(current, vmId);
     }
@@ -1974,8 +1977,9 @@ printf '%s' "$base"`,
     const github = token && account ? { token, login: account.login, name: account.name ?? account.login, email: account.email } : undefined;
     const env = envVars(this.secrets);
     const kubiKey = provider === "kubi" ? providerValues(this.settings, this.secrets, provider).agentKey : undefined;
+    const key = poolKey(provider);
     const credentials: VmCredentials = {
-      ...(await this.agents.vmSecrets()),
+      ...(key ? poolCredentials(key) : await this.agents.vmSecrets()),
       github,
       ...(Object.keys(env).length ? { env } : {}),
       ...(provider === "kubi" ? { screen: kubiKey ? { kubiKey } : {} } : {}),
@@ -1994,7 +1998,7 @@ printf '%s' "$base"`,
    */
   async syncCodexAuth() {
     if (!this.agents.codexDue()) return;
-    const boxes = [...this.boxes];
+    const boxes = [...this.boxes].filter(([, box]) => !usesPools(box.provider));
     let adopted = false;
     for (const [vmId, box] of boxes) {
       const current = await readCodexAuth(box);
