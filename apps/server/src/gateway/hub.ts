@@ -8,7 +8,8 @@ import { mayBeAwake, message, type Fleet } from "../fleet.ts";
 import type { VmLoad } from "../placement.ts";
 import type { Settings } from "../settings.ts";
 import { sleep } from "../runtime.ts";
-import { maynardPointer } from "../vm/maynard.ts";
+import { publishedCheckout } from "../vm/archive.ts";
+import { maynardPointer, maynardRoot } from "../vm/maynard.ts";
 import { primaryVm, type ProjectRow, type Store, type VmRow } from "../store.ts";
 import type { Traffic } from "../traffic.ts";
 import { T3Rejected, type Backend, type Frame } from "../vm/backend.ts";
@@ -141,6 +142,7 @@ export class Hub extends EventEmitter<HubEvents> {
   /** VMs being sent their held commands, so each gets them one at a time and in order. */
   private readonly replaying = new Map<string, Promise<void>>();
   private readonly configs: Map<string, ServerConfig>;
+  private readonly liveSchedules = new WeakSet<Backend>();
   private readonly schedules: Map<string, ScheduledTasks>;
   private readonly scheduledStarts = new Map<string, { at: number; failures: number; running: boolean }>();
   private readonly setupProgress = new Map<string, Wire>();
@@ -329,6 +331,7 @@ export class Hub extends EventEmitter<HubEvents> {
     backend.request("scheduledTasks.subscribe", {}, (frame) => {
       for (const snapshot of chunks(frame)) {
         if (!Array.isArray(snapshot.tasks)) continue;
+        this.liveSchedules.add(backend);
         this.schedules.set(vmId, snapshot as ScheduledTasks);
         this.store.saveSnapshot(vmId, "scheduled_tasks", snapshot);
       }
@@ -559,6 +562,10 @@ export class Hub extends EventEmitter<HubEvents> {
     const vmId = threadId ? this.store.threadVm(threadId) : null;
     const vm = vmId ? this.store.vm(vmId) : null;
     // No VM holds this thread any more (removed, or lost by the provider), so there is nothing left to change.
+    if (vm && (this.fleet.retiring?.has(vm.id) || (vm.state === "gone" && this.store.retired(vm.id)))) {
+      if (payload.type === "thread.visit") return this.sequence;
+      throw new Error("This archived sandbox has expired. Its conversation is read-only. Start a new thread to continue.");
+    }
     if (!vm || vm.state === "gone") return this.sequence;
     const commandId = str(payload.commandId) ?? crypto.randomUUID();
     if (payload.type === "message.dispatch") this.attachments.checkQueuedUploads(payload, vm.id);
@@ -735,7 +742,7 @@ export class Hub extends EventEmitter<HubEvents> {
     }
     const titles: [string, unknown][] = [];
     for (const [vmId, rows] of byVm) {
-      if (this.store.vmState(vmId) === "gone") continue;
+      if (this.store.vmState(vmId) === "gone" && !this.store.retired(vmId)) continue;
       for (const row of this.outRows(rows, vmId)) titles.push([row.id, row.title]);
     }
     return Object.fromEntries(titles);
@@ -790,7 +797,10 @@ export class Hub extends EventEmitter<HubEvents> {
       repositoryIdentity: { ...(into.repositoryIdentity as Wire), ...(project.repositoryIdentity as Wire) },
     });
     for (const [vmId, shell] of this.shells) {
-      if (this.store.vm(vmId)?.state === "gone") continue;
+      if (this.store.vm(vmId)?.state === "gone") {
+        if (this.store.retired(vmId)) archivedThreads.push(...this.outRows(shell.archivedThreads, vmId));
+        continue;
+      }
       for (const project of (this.out(shell.projects ?? [], vmId) as Row[])) {
         const known = registered.find((entry) => entry.id === project.id);
         if (known) {
@@ -1843,8 +1853,12 @@ export class Hub extends EventEmitter<HubEvents> {
    */
   private async saveThread(backend: Backend, vmId: string, row: Row, signal?: AbortSignal) {
     const stamp = threadStamp(row);
-    const { projection } = await backend.json<{ projection?: unknown }>(`/api/orchestration/threads/${encodeURIComponent(row.id)}`, { signal });
+    const { projection, hasMoreHistory } = await backend.json<{ projection?: Projection; hasMoreHistory?: boolean }>(
+      `/api/orchestration/threads/${encodeURIComponent(row.id)}`, { signal },
+    );
+    if (hasMoreHistory || projection?.thread?.id !== row.id) return false;
     this.cacheProjection(row.id, vmId, projection, stamp);
+    return true;
   }
 
   /**
@@ -1891,6 +1905,75 @@ export class Hub extends EventEmitter<HubEvents> {
     const backend = this.fleet.backend(vmId);
     const shell = this.reported.get(vmId);
     if (backend && shell) await this.saveThreads(vmId, backend, shell, this.sleepSaveMs);
+  }
+
+  /** Only dedicated private placements are eligible. Require a complete, nonempty set of archived owners. */
+  private archived(vmId: string, owner: string, shell: Shell | undefined, cutoff: number) {
+    const vm = this.store.vm(vmId);
+    if (!vm?.privateProjectId || vm.provider !== "agent37" || !vm.sandboxId || vm.checkpoint || vm.opencodePassword ||
+        vm.createdAt > cutoff || this.fleet.leased(vmId) || this.store.snapshot(vmId, "opencode_due") !== null) return false;
+    const project = this.store.project(vm.privateProjectId);
+    if (!project || !maynardPointer(project, vm.provider, vm.size) || this.store.vmProjects(vmId).length !== 1 ||
+        !project.vms.some(entry => entry.vmId === vmId && entry.checkoutPath === maynardRoot)) return false;
+    if (!Array.isArray(shell?.threads) || shell.threads.length || !Array.isArray(shell.archivedThreads) || hasLiveWork(shell)) return false;
+    const rows = shell.archivedThreads;
+    const ids = new Set(rows.map(row => row.id));
+    const owners = this.store.vmThreads(vmId);
+    return ids.has(owner) && ids.size === rows.length && owners.length === rows.length && owners.every(entry => ids.has(entry.id)) &&
+      rows.every(row => row.projectId === project.id && typeof row.archivedAt === "string" && Date.parse(row.archivedAt) <= cutoff &&
+        (!row.pendingBackgroundTasks || (Array.isArray(row.pendingBackgroundTasks) && !row.pendingBackgroundTasks.length)));
+  }
+
+  /** Hourly, one wake at a time. Uncertain or dirty machines are left for the idle sweep and retried the next day. */
+  async collectArchives(now = Date.now()) {
+    const day = 86_400_000;
+    const cutoff = now - 7 * day;
+    for (const { vmId, threadId } of this.store.archiveCandidates(now)) {
+      const vm = this.store.vm(vmId);
+      if (vm?.state !== "sleeping" || !vm.sandboxId || this.budget?.refusal() ||
+          !this.archived(vmId, threadId, this.shells.get(vmId), cutoff) ||
+          this.schedules.get(vmId)?.tasks.length || this.store.heldCommands(vmId).some(c => c.payload.type !== "thread.archive")) continue;
+      this.store.deferArchive(vmId, now + day);
+      const operation = "Check archived MaynardApp sandbox";
+      try {
+        const backend = await this.fleet.ensure(vmId);
+        const activity = this.store.vm(vmId)?.lastActivityAt;
+        await this.replayHeld(vmId);
+        const safe = (shell: Shell | undefined) => this.archived(vmId, threadId, shell, cutoff) &&
+          this.store.vm(vmId)?.lastActivityAt === activity && !this.store.heldCommands(vmId).length &&
+          this.liveSchedules.has(backend) && this.schedules.get(vmId)?.tasks.length === 0;
+        let verified = false;
+        await this.fleet.sleep(vmId, async live => {
+          if (live !== backend) return false;
+          const shell = await live.json<Shell>("/api/orchestration/shell");
+          if (!this.archived(vmId, threadId, shell, cutoff) || this.store.heldCommands(vmId).length) return false;
+          for (const row of shell.archivedThreads!) {
+            if (!(await this.saveThread(live, vmId, row, AbortSignal.timeout(30_000)))) return false;
+          }
+          const box = this.fleet.box(vmId);
+          if (!box || !(await publishedCheckout(box))) {
+            this.traffic.record({ kind: "system", operation, vmId, status: "error", reason: "Kept VM. Could not verify clean worktrees and published commits." });
+            return false;
+          }
+          const latest = await live.json<Shell>("/api/orchestration/shell");
+          const stamps = this.store.projectionStamps(vmId);
+          if (!safe(latest) || !latest.archivedThreads!.every(row => stamps.get(row.id) === threadStamp(row)) ||
+              !safe(this.shells.get(vmId))) return false;
+          this.reported.set(vmId, latest);
+          this.store.saveSnapshot(vmId, "shell", latest);
+          this.overlay(vmId);
+          verified = true;
+          return true;
+        });
+        if (verified && await this.fleet.retireArchive(vmId, vm.sandboxId, () => safe(this.shells.get(vmId)))) {
+          this.traffic.record({ kind: "provider", operation: "Released archived MaynardApp sandbox", vmId, provider: vm.provider, status: "ok" });
+          this.bump();
+          this.emit("shell");
+        }
+      } catch {
+        this.traffic.record({ kind: "system", operation, vmId, status: "error", reason: "Archive cleanup failed. Will check again tomorrow." });
+      }
+    }
   }
 
   // Idle sleep

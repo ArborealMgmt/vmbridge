@@ -424,7 +424,7 @@ export class Store extends EventEmitter<{ openCodeRevoked: [projectId: string] }
     this.emit("openCodeRevoked", projectId);
   }
 
-  private vmProjects(vmId: string) {
+  vmProjects(vmId: string) {
     return this.db.all<{ projectId: string }>("SELECT project_id AS projectId FROM project_vms WHERE vm_id = ?", vmId);
   }
 
@@ -521,6 +521,37 @@ export class Store extends EventEmitter<{ openCodeRevoked: [projectId: string] }
       `INSERT INTO vm_snapshots (vm_id, ${kind}) VALUES (?, ?) ON CONFLICT (vm_id) DO UPDATE SET ${kind} = excluded.${kind}`,
       vmId, JSON.stringify(value),
     );
+  }
+
+  vmThreads(vmId: string) {
+    return this.db.all<{ id: string }>("SELECT id FROM threads WHERE vm_id = ?", vmId);
+  }
+
+  dedicate(vmId: string, threadId: string) {
+    this.db.run("INSERT INTO private_threads (vm_id, thread_id) VALUES (?, ?)", vmId, threadId);
+  }
+
+  archiveCandidates(now: number) {
+    return this.db.all<{ vmId: string; threadId: string }>(
+      "SELECT vm_id AS vmId, thread_id AS threadId FROM private_threads WHERE retired_at IS NULL AND retry_at <= ?", now,
+    );
+  }
+
+  deferArchive(vmId: string, retryAt: number) {
+    this.db.run("UPDATE private_threads SET retry_at = ? WHERE vm_id = ?", retryAt, vmId);
+  }
+
+  retired(vmId: string) {
+    return !!this.db.one("SELECT 1 FROM private_threads WHERE vm_id = ? AND retired_at IS NOT NULL", vmId);
+  }
+
+  /** A provider deletion normally cascades to the entire conversation. Retain its read-only history instead. */
+  retireArchive(vmId: string) {
+    this.db.transaction(() => {
+      this.updateVm(vmId, { state: "gone", sandboxId: null, t3Token: null, error: null });
+      this.removeVmFromProjects(vmId);
+      this.db.run("UPDATE private_threads SET retired_at = ? WHERE vm_id = ?", Date.now(), vmId);
+    });
   }
 
   threadVm(threadId: string): string | null {

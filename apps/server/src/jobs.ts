@@ -20,6 +20,7 @@ export function bridgeJobs(deps: { hub: Hub; fleet: Fleet; boat: BoatSignIn; sta
   const { hub, fleet, boat, stats, openCodeSessions, usage, budget, traffic, watch } = deps;
   let budgetLevel = budget.status().level;
   return [
+    { name: "private thread cleanup", everyMs: 60 * 60_000, run: () => hub.collectArchives() },
     {
       name: "idle sweep",
       everyMs: 15_000,

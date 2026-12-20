@@ -478,6 +478,13 @@ export const migrations = [
   moveLegacySizes(),
   // Keep source-bearing VMs isolated even after project deletion, cancellation or a restart.
   `ALTER TABLE vms ADD COLUMN private_project_id TEXT;`,
+  // Only new dedicated thread placements opt in. Never infer ownership from a legacy VM's current thread count.
+  `CREATE TABLE IF NOT EXISTS private_threads (
+    vm_id TEXT PRIMARY KEY REFERENCES vms(id) ON DELETE CASCADE,
+    thread_id TEXT NOT NULL,
+    retry_at INTEGER NOT NULL DEFAULT 0,
+    retired_at INTEGER
+  );`,
 ];
 
 /**

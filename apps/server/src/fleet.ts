@@ -1321,6 +1321,28 @@ export class Fleet extends EventEmitter<FleetEvents> {
     if (vm && box) await this.driver(vm.provider).keepAlive(box);
   }
 
+  /** Only retire the exact paused machine checked by the archive job. A concurrent wake wins. */
+  retireArchive(vmId: string, sandboxId: string, eligible: () => boolean) {
+    return this.exclusive(vmId, async () => {
+      const vm = this.store.vm(vmId);
+      if (!vm?.privateProjectId || vm.provider !== "agent37" || vm.sandboxId !== sandboxId || vm.checkpoint ||
+          vm.state !== "sleeping" || this.connecting.has(vmId) || this.leased(vmId) || !eligible()) return false;
+      this.retiring.add(vmId);
+      try {
+        await this.driver(vm.provider).destroy(sandboxId);
+        this.store.retireArchive(vmId);
+        this.boxes.delete(vmId);
+        this.store.recordVmEvent(vm, "delete");
+        this.emit("changed");
+        return true;
+      } finally {
+        this.retiring.delete(vmId);
+      }
+    });
+  }
+
+  readonly retiring = new Set<string>();
+
   /** Deletes the VM at the provider. Its projects keep their other VMs, or get a new one next time. */
   destroy(vmId: string) {
     return this.exclusive(vmId, async () => {
@@ -1519,6 +1541,7 @@ export class Fleet extends EventEmitter<FleetEvents> {
           if (this.store.command(commandId)?.vmId !== vm.id) throw new Error("This commandId was already used for another request.");
         }
         if (!this.store.claimThread(threadId, vm.id)) throw new Error("This thread already belongs to another VM.");
+        this.store.dedicate(vm.id, threadId);
         return { vmId: vm.id, threadId };
       } catch (error) {
         await this.destroy(vm.id).catch(cause => this.failed("remove unused sandbox", cause, { vmId: vm.id, provider: vm.provider }));
