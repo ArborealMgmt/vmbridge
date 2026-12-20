@@ -1,3 +1,4 @@
+import { sealedInput } from "./sealed.ts";
 import { poolSetup } from "./pools.ts";
 import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
@@ -455,13 +456,15 @@ async function runFromFile(box: Box, program: string, timeoutMs: number, signal?
 }
 
 /**
- * Runs a bash program in the VM in one exec. It goes on stdin, so the files it writes never reach a command line. Bash
+ * Runs a bash program in the VM. Agent37 encodes stdin in argv, so seal sign-in programs there. Bash
  * reads `main` whole before running it, and it runs without stdin, so nothing it starts can read the rest of the program.
  */
-export async function runProgram(box: Box, body: string, what: string, timeoutMs = 120_000, signal?: AbortSignal) {
+export async function runProgram(box: Box, body: string, what: string, timeoutMs = 120_000, signal?: AbortSignal, seal = false) {
   signal?.throwIfAborted();
   const program = `set -euo pipefail\nmain() {\n${body}\n}\nmain </dev/null\n`;
-  const result = programFileProviders.has(box.provider)
+  const result = seal
+    ? await sealedInput(box, root + "/node/bin/node", program, "bash -s", timeoutMs, signal)
+    : programFileProviders.has(box.provider)
     ? await runFromFile(box, program, timeoutMs, signal)
     : await box.run("bash -s", { stdin: program, timeoutMs, signal });
   signal?.throwIfAborted();
@@ -487,7 +490,11 @@ function signIns(credentials: VmCredentials, fingerprint: string) {
 export async function writeCredentials(box: Box, credentials: VmCredentials, fingerprint: string) {
   const { files, removed } = signIns(credentials, fingerprint);
   if (credentials.codexAuthJson) files[codexAuthPath] = credentials.codexAuthJson;
-  await runProgram(box, ["umask 077", put, writes(files), `rm -f ${removed.join(" ")}`].join("\n"), "Writing sign-ins");
+  await runProgram(box, ["umask 077", put, writes(files), `rm -f ${removed.join(" ")}`].join("\n"), "Writing sign-ins", 120_000, undefined, sealSignIns(box));
+}
+
+function sealSignIns(box: Box) {
+  return box.provider === "agent37" && process.env.VMBRIDGE_AGENT37_SEAL_SIGNINS === "1";
 }
 
 /** What `startT3` needs to know about a T3 server, as found in the VM. */
@@ -521,6 +528,10 @@ export async function prepareVm(
 ): Promise<PreparedVm> {
   // `guest` probes with bash: after a restore T3 cannot be running yet, and a cold Node start costs about 2 s there.
   const bashProbe = readiness === "guest";
+  const seal = sealSignIns(box) && Object.keys(credentials).length > 0;
+  // An empty, non-snapshot VM needs managed Node before it can decrypt sign-ins.
+  if (seal && !(await box.run(`test -x ${root}/node/bin/node`, { signal, timeoutMs: 10_000 })).ok)
+    await prepareVm(box, t3Version, {}, "", signal, readiness);
   const { files, removed } = signIns(credentials, fingerprint);
   const stamp = setupStamp(t3Version);
   // A new name each time, as for `put`.
@@ -558,7 +569,7 @@ export async function prepareVm(
     `if answer="$(${bashProbe ? "t3_get" : `node -e ${quote(probeScript)}`})"; then echo "t3 $(printf '%s' "$answer" | base64 | tr -d '\\n')"; fi`,
     `[ ! -f ${startedCredentialsPath} ] || echo "started $(cat ${startedCredentialsPath})"`,
   );
-  const stdout = await runProgram(box, lines.join("\n"), "VM setup", 10 * 60_000, signal);
+  const stdout = await runProgram(box, lines.join("\n"), "VM setup", 10 * 60_000, signal, seal);
   const report = new Map<string, string>();
   for (const line of stdout.split("\n")) {
     const space = line.indexOf(" ");

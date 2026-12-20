@@ -1,4 +1,4 @@
-import { publicEncrypt } from "node:crypto";
+import { sealedInput } from "./sealed.ts";
 import { closeSync, constants, fstatSync, openSync, readFileSync } from "node:fs";
 import type { Box } from "../providers/types.ts";
 import { quote, root } from "./runtime.ts";
@@ -34,33 +34,10 @@ export async function installMemory(box: Box, env = process.env, request: typeof
       !Array.isArray(scope.tags) || scope.tags.length !== 1 || scope.tags[0] !== namespace)
     throw Error("Unexpected personal memory scope");
   const script = readFileSync(helper, "utf8");
-  // Both Agent37 file uploads and command stdin are encoded in shell arguments.
-  // Only send RSA-OAEP ciphertext. The guest's temporary private key stays in /run.
-  const pathInGuest = "/run/vmbridge-memory-" + crypto.randomUUID();
-  const node = root + "/node/bin/node";
-  const generate = `
-    const { publicKey, privateKey } = require("node:crypto").generateKeyPairSync("rsa", { modulusLength: 3072 });
-    require("node:fs").writeFileSync(process.argv[1], privateKey.export({ type: "pkcs8", format: "pem" }),
-      { flag: "wx", mode: 0o600 });
-    process.stdout.write(publicKey.export({ type: "spki", format: "pem" }));`;
-  const decrypt = `
-    const fs = require("node:fs");
-    const key = fs.readFileSync(process.argv[1]);
-    fs.unlinkSync(process.argv[1]);
-    process.stdout.write(require("node:crypto").privateDecrypt(
-      { key, oaepHash: "sha256" }, Buffer.from(process.argv[2], "base64")));
-  `;
   try {
-    const pair = await box.run(`${node} -e ${quote(generate)} ${pathInGuest}`, { timeoutMs: 15_000 });
-    if (!pair.ok) throw Error();
-    const sealed = publicEncrypt({ key: pair.stdout, oaepHash: "sha256" }, Buffer.from(key)).toString("base64");
-    const pipeline = `set -eo pipefail; umask 077
-${node} -e ${quote(decrypt)} ${pathInGuest} ${quote(sealed)} |
-python3 -I -B -c ${quote(script)} apply bridge --namespace ${quote(namespace)} --migrate`;
-    const result = await box.run("bash -c " + quote(pipeline), { timeoutMs: 40_000 });
-    if (!result.ok) throw Error();
+    await sealedInput(box, root + "/node/bin/node", key,
+      `python3 -I -B -c ${quote(script)} apply bridge --namespace ${quote(namespace)} --migrate`, 40_000);
   } catch {
-    await box.run("rm -f " + pathInGuest, { timeoutMs: 5000 }).catch(() => {});
     throw Error("Personal memory installation failed");
   }
 }
