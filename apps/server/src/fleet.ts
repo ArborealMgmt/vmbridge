@@ -1,3 +1,4 @@
+import { installMemory } from "./vm/supermemory.ts";
 import { installMcp } from "./bun/maynard-mcp.ts";
 import { installBrowser } from "./vm/maynard-browser.ts";
 import { installMaynardDev, privateSkills, startMaynardDev } from "./vm/maynard-dev.ts";
@@ -850,6 +851,11 @@ export class Fleet extends EventEmitter<FleetEvents> {
       if (vm.privateProjectId) await installMaynardDev(box, process.env.VMBRIDGE_MAYNARD_PHONE_ORIGIN ? `${process.env.VMBRIDGE_MAYNARD_PHONE_ORIGIN}/_maynard/${vm.id}` : undefined);
       const oid = process.env.VMBRIDGE_MAYNARD_MCP_OID;
       const projectId = vm.privateProjectId;
+      if (projectId && maynardPointer(this.store.project(projectId) ?? undefined, vm.provider, vm.size)) {
+        await installMemory(box).catch(() => {
+          this.failed("prepare Supermemory", new Error("Personal memory unavailable"), { vmId: vm.id, provider: vm.provider });
+        });
+      }
       if (oid && projectId && process.env.VMBRIDGE_MAYNARD_MCP_HELPER &&
           maynardPointer(this.store.project(projectId) ?? undefined, vm.provider, vm.size)) {
         this.maynardChannels.get(vm.id)?.abort();
