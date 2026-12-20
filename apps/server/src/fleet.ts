@@ -1476,10 +1476,55 @@ export class Fleet extends EventEmitter<FleetEvents> {
   nextThreadVm(projectId: string): string | null {
     const project = this.store.project(projectId);
     const primary = project && primaryVm(project);
-    if (!project || !primary) return null;
+    if (!project || !primary || this.store.vm(primary.vmId)?.privateProjectId) return null;
     if (!primary.checkoutPath) return primary.vmId;
     const choice = this.threadChoice(project, primary.vmId, new Set());
     return choice?.kind === "use" ? choice.load.vmId : null;
+  }
+
+  /** A private T3 launch never falls back to a shared checkout, even after a failed restore. */
+  async placePrivateThread(projectId: string, request: {
+    threadId: string;
+    commandId?: string;
+    fingerprint: string;
+    progress: (detail: string) => void;
+    signal?: AbortSignal;
+  }) {
+    const { commandId, fingerprint, progress, threadId } = request;
+    const signal = request.signal ?? new AbortController().signal;
+    return this.exclusive(`project:${projectId}`, async () => {
+      signal.throwIfAborted();
+      const project = this.project(projectId);
+      // Another launch may have committed while we waited for the project lock.
+      const previous = commandId ? this.store.command(commandId) : null;
+      if (previous && previous.fingerprint !== fingerprint) throw new Error("This commandId was already used for another request.");
+      const existing = previous?.vmId ?? this.store.threadVm(threadId);
+      if (existing) {
+        if (!project.vms.some(entry => entry.vmId === existing)) throw new Error("This project has no checkout on that VM.");
+        return { vmId: existing, threadId: previous?.threadId ?? threadId };
+      }
+      if (!maynardPointer(project, "agent37", "4x8")) throw new Error("The private MaynardApp image is not configured.");
+      const limit = 20;
+      if (project.vms.filter(entry => this.store.vm(entry.vmId)?.state !== "gone").length >= limit) {
+        throw new Error(`MaynardApp has reached its limit of ${limit} VMs. Resume an existing thread or remove an unused VM before starting another.`);
+      }
+      progress("Restoring a fresh MaynardApp sandbox");
+      const vm = await this.create({ provider: "agent37", size: "4x8", project, signal, discardOnError: true });
+      try {
+        await this.setUp(vm.id, projectId, progress, { signal });
+        signal.throwIfAborted();
+        // Publish both routes before unlocking, including for retries with a generated thread ID.
+        if (commandId) {
+          this.store.saveCommand(commandId, vm.id, fingerprint, threadId);
+          if (this.store.command(commandId)?.vmId !== vm.id) throw new Error("This commandId was already used for another request.");
+        }
+        if (!this.store.claimThread(threadId, vm.id)) throw new Error("This thread already belongs to another VM.");
+        return { vmId: vm.id, threadId };
+      } catch (error) {
+        await this.destroy(vm.id).catch(cause => this.failed("remove unused sandbox", cause, { vmId: vm.id, provider: vm.provider }));
+        throw error;
+      }
+    });
   }
 
   private project(projectId: string): ProjectRow {

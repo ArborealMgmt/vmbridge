@@ -8,6 +8,7 @@ import { mayBeAwake, message, type Fleet } from "../fleet.ts";
 import type { VmLoad } from "../placement.ts";
 import type { Settings } from "../settings.ts";
 import { sleep } from "../runtime.ts";
+import { maynardPointer } from "../vm/maynard.ts";
 import { primaryVm, type ProjectRow, type Store, type VmRow } from "../store.ts";
 import type { Traffic } from "../traffic.ts";
 import { T3Rejected, type Backend, type Frame } from "../vm/backend.ts";
@@ -1368,6 +1369,14 @@ export class Hub extends EventEmitter<HubEvents> {
     }
   }
 
+  private usesPrivateCheckout(project: ProjectRow): boolean {
+    const primary = primaryVm(project);
+    if (primary) return this.store.vm(primary.vmId)?.privateProjectId === project.id;
+    if (!maynardPointer(project, "agent37", "4x8")) return false;
+    const target = this.fleet.placement(project.url);
+    return Boolean(maynardPointer(project, target.provider, target.size));
+  }
+
   /**
    * Routes a request, waiting briefly when it names a thread no VM has reported yet. A child thread a VM starts
    * itself (T3's delegate_task) reaches its parent's stream a moment before that VM's shell lists it, so a
@@ -1450,6 +1459,10 @@ export class Hub extends EventEmitter<HubEvents> {
     if (projects.length > 1 || vms.size > 1) throw new Error("This request mixes projects from different VMs.");
     const [project] = projects;
     const launching = tag === "orchestration.launchThread";
+    const bootstrap = payload.bootstrap as { createThread?: Wire } | undefined;
+    const creating = tag === "orchestration.dispatchCommand" &&
+      (payload.type === "thread.create" || (payload.type === "thread.turn.start" && bootstrap?.createThread?.projectId));
+    const privateLaunch = project && (launching || creating) && !payload.parentThreadId && !payload.sourceThreadId && this.usesPrivateCheckout(project);
     // Known before placement, so placement can count it toward its VM's load.
     let threadId = launching ? (previous?.threadId ?? str(payload.threadId) ?? crypto.randomUUID()) : undefined;
     const reserve = (id: string, vmId: string) => {
@@ -1465,6 +1478,9 @@ export class Hub extends EventEmitter<HubEvents> {
     // A thread asking for the checkout itself rather than a worktree of its own.
     const inCheckout = (payload.workspaceStrategy as Wire | undefined)?.type === "root";
     let vmId: string;
+    if (privateLaunch && !previous && vms.size && !this.store.threadVm(str(payload.threadId) ?? "")) {
+      throw new Error("Start a new MaynardApp thread from the project instead of an existing VM path.");
+    }
     if (previous || vms.size) vmId = this.route(payload, previous?.vmId);
     else if (homeMethods.has(tag)) vmId = this.homeVm() ?? (await this.fleet.any());
     else if (project && allocate) {
@@ -1474,7 +1490,14 @@ export class Hub extends EventEmitter<HubEvents> {
       this.on("placement", listener);
       signal?.addEventListener("abort", stop, { once: true });
       try {
-        if (threadId && inCheckout) {
+        if (privateLaunch) {
+          const id = threadId ?? str(payload.threadId);
+          if (!id) throw new Error("A new MaynardApp thread needs a thread ID.");
+          const placed = await this.fleet.placePrivateThread(project.id, { threadId: id, commandId, fingerprint, signal, progress: report });
+          vmId = placed.vmId;
+          threadId = placed.threadId;
+          reserve(threadId, vmId);
+        } else if (threadId && inCheckout) {
           // Clients see one folder for the project, which requests without a thread take to its primary VM's checkout.
           // A thread working in the checkout goes there too, so they show the files it changes.
           vmId = await this.fleet.place(project.id, report, { signal });
@@ -1525,7 +1548,9 @@ export class Hub extends EventEmitter<HubEvents> {
       const placed = project && this.store.project(project.id);
       // A project is a fresh clone, so threads start in their own worktree unless they ask for the checkout. A project
       // with no remote is not VM Bridge's, so T3 there decides (T3 runs a scratch thread in its own folder).
-      if (placed && !outgoing.workspaceStrategy) outgoing.workspaceStrategy = { type: "worktree", baseRef: placed.branch ?? "HEAD" };
+      if (placed && !outgoing.workspaceStrategy) {
+        outgoing.workspaceStrategy = privateLaunch ? { type: "root" } : { type: "worktree", baseRef: placed.branch ?? "HEAD" };
+      }
     }
     // A fork, such as a side chat, is made on its source thread's VM.
     const created = payload.type === "thread.create" ? str(payload.threadId) : payload.type === "thread.fork" ? str(payload.targetThreadId) : undefined;
