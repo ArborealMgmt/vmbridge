@@ -65,6 +65,23 @@ AWS, which uses EC2 instances you already have, is experimental: it shows under 
 VM Bridge starts with `--enable-aws-provider` (on `run` or `service install`) or with
 `VMBRIDGE_ENABLE_AWS_PROVIDER=1` set. See [docs/PROVIDERS.md](docs/PROVIDERS.md).
 
+## Archiving private MaynardApp threads on Agent37
+
+New dedicated sandboxes become eligible for cleanup seven days after the last
+thread on the VM is archived. Until cleanup, unarchiving keeps the same sandbox.
+After cleanup, the bridge keeps the saved conversation for reading. Start a
+new thread for further work. The VM's processes and disk are gone, and its
+slot is available again.
+
+Push work before archiving. Save anything you need from ignored files and
+outside Git separately. An hourly job briefly wakes eligible sleeping VMs,
+checks every attached worktree for changes and verifies that local commits
+are reachable from live GitHub branches or tags. It skips stashes, active
+work, scheduled tasks, OpenCode VMs, incomplete history and failed checks.
+After a failed check it waits a day to retry. Wakes can incur provider charges.
+The job leaves older VMs, project registration VMs, other providers, Neon
+branches and base images alone.
+
 ## OpenCode connections
 
 Open a project's OpenCode address from the dashboard and sign in as `opencode` with the project

@@ -2675,6 +2675,105 @@ describe("private MaynardApp restores", () => {
     return { ...ctx, hub };
   }
 
+  const week = 7 * 86_400_000;
+  async function sleepingArchive() {
+    const ctx = field();
+    const { fleet, t3, store, settings, traffic, box } = ctx;
+    const { vmId } = await fleet.placePrivateThread(app.id, { threadId: "owner", fingerprint: "", progress: () => {} });
+    await fleet.sleep(vmId);
+    const now = Date.now() + week + 1000;
+    const row = { id: "owner", projectId: app.id, archivedAt: new Date(now - week).toISOString(), status: "idle" };
+    t3.state.shell = { threads: [], archivedThreads: [row], projects: [] };
+    store.saveSnapshot(vmId, "shell", t3.state.shell);
+    const hub = new Hub(store, settings, fleet, traffic, unmeasured);
+    const run = box.run.bind(box);
+    const probe = { answer: () => ok("published\n"), tasks: [] as Wire[] };
+    box.run = ((command, options) => command.includes("GIT_NO_REPLACE_OBJECTS") ? Promise.resolve(probe.answer()) : run(command, options)) as Box["run"];
+    t3.state.answer = (tag, _, requestId) => {
+      if (tag === "server.getConfig") return { environment: { orchestrationProtocolVersion: 2 } };
+      if (tag === "scheduledTasks.subscribe") {
+        for (const socket of t3.sockets) socket.send(JSON.stringify({ _tag: "Chunk", requestId, values: [{ tasks: probe.tasks }] }));
+        return open;
+      }
+      return tag.includes("subscribe") ? open : null;
+    };
+    return { ...ctx, hub, vmId, now, row, probe };
+  }
+
+  test("seven days after the last archive, release only the sandbox and keep readable history across restart", async () => {
+    const { fleet, store, events, hub, vmId, now, settings, traffic } = await sleepingArchive();
+    await hub.collectArchives(now - 1);
+    expect(events).toEqual(["create", "wake", "sleep"]);
+    await hub.collectArchives(now);
+    expect(events).toEqual(["create", "wake", "sleep", "wake", "sleep", "destroy sb1"]);
+    expect(store.project(app.id)?.vms).toHaveLength(0);
+    expect(store.vm(vmId)?.state).toBe("gone");
+    expect(store.vm(vmId)?.sandboxId).toBeNull();
+    expect(store.archiveCandidates(now + week)).toHaveLength(0);
+    hub.close();
+    const reopened = new Hub(store, settings, fleet, traffic, unmeasured);
+    expect(reopened.shell().archivedThreads?.map(row => row.id)).toEqual(["owner"]);
+    expect(store.projection<Projection>("owner", vmId)?.thread?.id).toBe("owner");
+    expect(() => reopened.holdCommand({ type: "thread.unarchive", threadId: "owner" })).toThrow("read-only");
+    reopened.close();
+  });
+
+  test("legacy private VMs, missing owners, active children and pending unarchives cannot be collected", async () => {
+    const { store, events, hub, vmId, now, fleet } = await sleepingArchive();
+    store.setThreadVm("child", vmId);
+    await hub.collectArchives(now);
+    expect(events).toHaveLength(3);
+    store.db.run("DELETE FROM threads WHERE id = 'child'");
+    hub.holdCommand({ type: "thread.unarchive", threadId: "owner" });
+    await hub.collectArchives(now);
+    expect(events).toHaveLength(3);
+    hub.close();
+    store.insertProject({ ...app, id: "legacy" });
+    const legacy = await fleet.place("legacy");
+    expect(store.archiveCandidates(now).some(c => c.vmId === legacy)).toBe(false);
+  });
+
+  test("the youngest archived child sets the deadline and an unarchive during pause cancels deletion", async () => {
+    const { store, events, hub, vmId, now, driver, t3, row, settings, fleet, traffic } = await sleepingArchive();
+    hub.close();
+    store.setThreadVm("child", vmId);
+    const child = { ...row, id: "child", archivedAt: new Date(now - week + 1000).toISOString() };
+    t3.state.shell.archivedThreads = [row, child];
+    store.saveSnapshot(vmId, "shell", t3.state.shell);
+    const current = new Hub(store, settings, fleet, traffic, unmeasured);
+    await current.collectArchives(now);
+    expect(events).toHaveLength(3);
+    const pause = driver.sleep;
+    driver.sleep = async () => {
+      current.holdCommand({ type: "thread.unarchive", threadId: "child" });
+      return pause();
+    };
+    await current.collectArchives(now + 1000);
+    expect(events).toEqual(["create", "wake", "sleep", "wake", "sleep"]);
+    expect(store.vm(vmId)?.sandboxId).toBe("sb1");
+    current.close();
+  });
+
+  for (const reason of ["dirty", "schedule", "active child", "recent archive", "missing history", "partial history", "concurrent use", "provider failure"]) {
+    test("keep archived VM on " + reason, async () => {
+      const { hub, now, vmId, store, probe, t3, driver, fleet, row } = await sleepingArchive();
+      if (reason === "dirty") probe.answer = () => ok("unknown");
+      if (reason === "schedule") probe.tasks.push({ id: "scheduled" });
+      if (reason === "active child") t3.state.shell.threads = [{ id: "child", projectId: app.id }];
+      if (reason === "recent archive") t3.state.shell.archivedThreads = [{ ...row, archivedAt: new Date(now - 500).toISOString() }];
+      if (reason === "missing history") t3.state.thread = async () => new Response(null, { status: 500 });
+      if (reason === "partial history") t3.state.thread = async () => Response.json({ projection: { thread: row }, hasMoreHistory: true });
+      if (reason === "concurrent use") probe.answer = () => { fleet.touch(vmId, now); return ok("published"); };
+      if (reason === "provider failure") driver.destroy = async () => { throw Error("provider unavailable"); };
+      await hub.collectArchives(now);
+      expect(store.vm(vmId)?.sandboxId).toBe("sb1");
+      expect(store.project(app.id)?.vms).toHaveLength(1);
+      expect(store.archiveCandidates(now + 1000)).toHaveLength(0);
+      expect(store.archiveCandidates(now + week)).toHaveLength(1);
+      hub.close();
+    });
+  }
+
   test("fresh private roots and worktrees, durable routing and concurrent command retries", async () => {
     const { hub, store, fleet, settings, traffic } = privateHub();
     const tag = "orchestration.launchThread";
