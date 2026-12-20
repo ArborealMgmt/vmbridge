@@ -1,5 +1,6 @@
+import { spawnSync } from "node:child_process";
 import { expect, test } from "bun:test";
-import { chmodSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { readdirSync, chmodSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { Box } from "../src/providers/types.ts";
@@ -13,18 +14,19 @@ test("verify a personal key before provisioning, rotate on wake and suppress gue
     VMBRIDGE_MAYNARD_MEMORY_NAMESPACE: "dev_test" };
   const sent: string[] = [];
   let ok = true;
-  const box = { provider: "agent37", files: {
-    write: async (file: string, data: string, options: { mode: number }) => {
-      expect(file).toStartWith("/root/.vmbridge-memory-");
-      expect(options.mode).toBe(0o600);
-      sent.push(data);
-    },
-  }, run: async (cmd: string) => {
-    if (cmd.startsWith("rm -f ")) return { ok: true };
-    expect(cmd).not.toContain("sm_");
-    expect(cmd).toContain("apply bridge --namespace 'dev_test' --migrate");
-    expect(cmd).toContain("exec </root/.vmbridge-memory-");
-    return { ok, stderr: sent.at(-1) };
+  const box = { provider: "agent37", run: async (cmd: string) => {
+    for (const value of ["sm_first", "sm_second"]) {
+      expect(cmd).not.toContain(value);
+      expect(cmd).not.toContain(Buffer.from(value).toString("base64"));
+    }
+    const local = cmd.replaceAll("/workspace/.vmbridge/node/bin/node", "node")
+      .replaceAll("/run/vmbridge-memory-", dir + "/guest-");
+    const result = spawnSync("bash", ["-c", local], { encoding: "utf8" });
+    if (cmd.includes("apply bridge")) {
+      sent.push(result.stdout);
+      return { ok: ok && result.status === 0, stderr: sent.at(-1) };
+    }
+    return { ok: result.status === 0, stdout: result.stdout };
   } } as unknown as Box;
   const session = (tags: string[], permission = "write") => (async (_url: string, init: RequestInit) => {
     expect(init.redirect).toBe("error");
@@ -34,7 +36,7 @@ test("verify a personal key before provisioning, rotate on wake and suppress gue
   try {
     await installMemory(box, {}, valid);
     await installMemory({ provider: "instabox" } as unknown as Box, env, valid);
-    writeFileSync(helper, "print('fixture')");
+    writeFileSync(helper, "import sys; print(sys.stdin.read())");
     writeFileSync(path, "sm_first", { mode: 0o644 });
     await expect(installMemory(box, env, valid)).rejects.toThrow("private");
     chmodSync(path, 0o600);
@@ -47,7 +49,8 @@ test("verify a personal key before provisioning, rotate on wake and suppress gue
     expect(sent).toEqual(["sm_first\n", "sm_second\n"]);
     ok = false;
     await expect(installMemory(box, env, valid)).rejects.toThrow(/^Personal memory installation failed$/);
+    expect(readdirSync(dir).sort()).toEqual(["helper", "key"]);
   } finally {
     rmSync(dir, { recursive: true });
   }
-});
+}, 30_000);
