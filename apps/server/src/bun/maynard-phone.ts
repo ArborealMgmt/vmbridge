@@ -32,10 +32,11 @@ export function serveMaynard(hub: Hub) {
   const offline = (id: string) => channels.get(id)?.lifetime.abort();
   hub.on("offline", offline);
   rmSync(unix, { force: true });
+  // Unix sockets ignore listener.timeout(req, ...). A cold wake can exceed the 10s default.
+  // @ts-expect-error Bun 1.4 supports idleTimeout on Unix sockets but its UnixServeOptions omits it.
   const server = Bun.serve({
-    unix, maxRequestBodySize: peerRequestBytes,
-    async fetch(req, listener) {
-      listener.timeout(req, 120);
+    unix, idleTimeout: 120, maxRequestBodySize: peerRequestBytes,
+    async fetch(req) {
       const route = phoneRequest(req, origin, owner);
       if (!route) return new Response("Private MaynardApp link required.", { status: 403 });
       const { id } = route;
