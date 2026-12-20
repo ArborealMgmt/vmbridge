@@ -1,3 +1,4 @@
+import { privateSkills } from "./vm/maynard-dev.ts";
 import {
   agentFeedbackModes,
   agentKinds,
@@ -935,6 +936,7 @@ export class Admin {
   }
 
   private skillsPending(vm: VmRow, skills: SkillsState) {
+    if (vm.privateProjectId) skills = privateSkills(skills);
     return vm.sandboxId !== null && vm.skills !== skills.fingerprint && (skills.skills.length > 0 || skills.instructions.length > 0 || vm.skills !== null);
   }
 

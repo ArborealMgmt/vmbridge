@@ -2692,6 +2692,25 @@ describe("private MaynardApp restores", () => {
     expect(snapshots).toEqual(["nightly1", "nightly2"]);
   });
 
+  test("private instructions survive dashboard updates without changing the shared defaults", async () => {
+    const { fleet, skills, synced, store } = field();
+    skills.instructions.save("AGENTS.md", "Original");
+    const id = await fleet.place(app.id);
+    const initial = synced.at(-1)!.instructions;
+    expect(initial.find(i => i.agent === "codex")?.text).toStartWith("Original");
+    for (const agent of ["codex", "claude"]) expect(initial.find(i => i.agent === agent)?.text).toContain("pnpm dev");
+    expect(skills.state().instructions.every(i => !i.text.includes("Agent37"))).toBe(true);
+    const fingerprint = store.vm(id)?.skills;
+    await fleet.shareSkills();
+    expect(synced).toHaveLength(1);
+    skills.instructions.save("CLAUDE.md", "Additional");
+    await fleet.shareSkills();
+    expect(store.vm(id)?.skills).not.toBe(fingerprint);
+    const claude = synced.at(-1)!.instructions.find(i => i.agent === "claude")!;
+    expect(claude.text).toStartWith("Additional");
+    expect(claude.text).toContain("MaynardApp on Agent37");
+  });
+
   test("no billable create on an invalid pointer or missing repository access", async () => {
     const { fleet, secrets, events } = field();
     secrets.set("github.token", "denied");

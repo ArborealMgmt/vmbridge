@@ -1,3 +1,4 @@
+import { installMaynardDev, privateSkills } from "./vm/maynard-dev.ts";
 import { configurePools, poolCredentials, poolKey, usesPools } from "./vm/pools.ts";
 import { randomBytes } from "node:crypto";
 import { EventEmitter } from "node:events";
@@ -837,6 +838,7 @@ export class Fleet extends EventEmitter<FleetEvents> {
       watch.lap("open T3 socket");
       this.emit("wakeDetail", vm.id, "Reading T3's settings");
       if (credentials.poolKey) await configurePools(backend, credentials.poolKey, vm.t3Credentials !== fingerprint);
+      if (vm.privateProjectId) await installMaynardDev(box);
       this.store.updateVm(vm.id, { t3Token: server.token, t3Version: version, t3Credentials: server.credentials, lastConnectedAt: Date.now() });
       await this.onConnect(vm.id, backend);
       watch.lap("read T3 config");
@@ -931,7 +933,8 @@ export class Fleet extends EventEmitter<FleetEvents> {
    */
   private async syncSkills(vmId: string, box: Box, manifest?: string | null) {
     const vm = this.store.vm(vmId);
-    const state = this.skills.state(Boolean(vm && hasScreen(vm.provider)));
+    const shared = this.skills.state(Boolean(vm && hasScreen(vm.provider)));
+    const state = vm?.privateProjectId ? privateSkills(shared) : shared;
     if (!state.skills.length && !state.instructions.length && !vm?.skills) return false;
     const started = performance.now();
     let changed: boolean;
@@ -956,7 +959,9 @@ export class Fleet extends EventEmitter<FleetEvents> {
         this.exclusive(vmId, async () => {
           const box = this.boxes.get(vmId);
           const vm = this.store.vm(vmId);
-          if (!box || !vm || !this.backend(vmId) || vm.skills === this.skills.state(hasScreen(vm.provider)).fingerprint) return;
+          if (!box || !vm || !this.backend(vmId)) return;
+          const state = this.skills.state(hasScreen(vm.provider));
+          if (vm.skills === (vm.privateProjectId ? privateSkills(state) : state).fingerprint) return;
           await this.syncSkills(vmId, box);
         }).catch(() => {}),
       ),
