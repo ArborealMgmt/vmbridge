@@ -476,6 +476,8 @@ export const migrations = [
   `,
   `ALTER TABLE vm_snapshots ADD COLUMN opencode_due TEXT;`,
   moveLegacySizes(),
+  // Keep source-bearing VMs isolated even after project deletion, cancellation or a restart.
+  `ALTER TABLE vms ADD COLUMN private_project_id TEXT;`,
 ];
 
 /**

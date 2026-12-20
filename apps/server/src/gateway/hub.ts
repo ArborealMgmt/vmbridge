@@ -248,7 +248,7 @@ export class Hub extends EventEmitter<HubEvents> {
   }
 
   private workspaceHosts() {
-    return this.store.vms().filter((vm) => vm.state !== "gone" && this.configs.has(vm.id));
+    return this.store.vms().filter((vm) => !vm.privateProjectId && vm.state !== "gone" && this.configs.has(vm.id));
   }
 
   /** Only the home VM creates projects from scratch threads. Any VM can own a workspace being moved. */
