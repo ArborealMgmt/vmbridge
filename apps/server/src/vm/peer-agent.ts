@@ -28,7 +28,7 @@ const fs = require("node:fs");
 const net = require("node:net");
 const http = require("node:http");
 const { once } = require("node:events");
-const { secret, proof, port, environmentId } = JSON.parse(fs.readFileSync(0, "utf8"));
+const { secret, proof, port, environmentId, maynard } = JSON.parse(fs.readFileSync(0, "utf8"));
 const host = "127.0.0.1";
 const limit = ${peerRequestBytes};
 const isUpload = (method, path, type) => method === "POST" && ${bundleUpload}.test(path) && type === "${bundleType}";
@@ -79,6 +79,27 @@ const server = net.createServer(socket => {
     pending.set(id, request);
     const { signal } = controller;
     try {
+      // A separate, host-selected channel. Never switch a peer session to a dev server
+      // based on an incoming request, and never accept a destination from the browser.
+      if (maynard) {
+        const origin = "http://127.0.0.1:32671";
+        const url = new URL(path, origin);
+        if (url.origin !== origin || !["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE"].includes(method)) throw Error();
+        const payload = body ? Buffer.from(body, "base64") : undefined;
+        if (payload && payload.length > limit) throw Error();
+        const result = await fetch(url, { method, body: payload, redirect: "manual", signal,
+          headers: headers(message.headers, ["content-type", "accept", "x-sveltekit-invalidated", "x-sveltekit-action"]) });
+        const outgoing = headers(Object.fromEntries(result.headers), ["content-type", "content-disposition"]);
+        const location = result.headers.get("location");
+        if (location && new URL(location, origin).origin === origin) {
+          const dest = new URL(location, origin);
+          if (!dest.pathname.startsWith("//")) outgoing.location = dest.pathname + dest.search + dest.hash;
+        }
+        send({ id, status: result.status, headers: outgoing });
+        if (result.body) for await (const data of result.body) send({ id, data: Buffer.from(data).toString("base64") });
+        send({ id, end: true });
+        return;
+      }
       const origin = "${targetOrigin}";
       const url = new URL(path, origin);
       const allowed = method === "GET" ? ${JSON.stringify([descriptor, ...reads])} : ${JSON.stringify([...publicPosts, ...posts])};
@@ -178,11 +199,11 @@ server.listen(0, host, () => fs.writeFileSync(process.argv[1], String(server.add
 `;
 
 /** Secrets travel on stdin, never through argv, the process environment or a log. */
-export function peerProgram(secret: string, proof: string, port: number, environmentId: string) {
+export function peerProgram(secret: string, proof: string, port: number, environmentId: string, maynard = false) {
   return `export PATH="${root}/node/bin:$PATH"
 ready=$(mktemp)
 setsid nohup node -e ${quote(agent)} "$ready" >/dev/null 2>&1 <<'INPUT' &
-${JSON.stringify({ secret, proof, port, environmentId })}
+${JSON.stringify({ secret, proof, port, environmentId, maynard })}
 INPUT
 for _ in $(seq 50); do [ -s "$ready" ] && break; sleep 0.1; done
 cat "$ready"

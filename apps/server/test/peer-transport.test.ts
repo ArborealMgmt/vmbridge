@@ -3,6 +3,7 @@ import { connect, type Socket } from "node:net";
 import { expect, test } from "bun:test";
 import { providerIds } from "@vmbridge/contracts";
 import { hashToken } from "../src/auth/tokens.ts";
+import { peerChannel } from "../src/bun/peer-channel.ts";
 import { PrivatePeers } from "../src/bun/peer-routes.ts";
 import { openDatabase } from "../src/bun/sqlite.ts";
 import { openSocket } from "../src/bun/socket.ts";
@@ -21,7 +22,7 @@ import { testEncryption } from "./key.ts";
 
 // Run the real helper on loopback. Daytona supplies stdin through a temporary file.
 function sandbox(provider: string, origin: string) {
-  const local = (script: string) => script.replaceAll(targetOrigin, origin).replace("setsid nohup", Bun.which("setsid") ? "setsid nohup" : "nohup");
+  const local = (script: string) => script.replaceAll(targetOrigin, origin).replaceAll("http://127.0.0.1:32671", origin).replace("setsid nohup", Bun.which("setsid") ? "setsid nohup" : "nohup");
   return {
     provider,
     files: { write: (path: string, text: string) => Bun.write(path, local(text), { mode: 0o600 }) },
@@ -383,4 +384,28 @@ test("provider sessions cross an Authorization preview only inside the verified 
   environmentId = "replacement";
   expect((await mcpUpstream(t.hub, request("POST"), "docs--superserve")).status).toBe(403);
   expect(requests).toHaveLength(4);
+});
+
+test("MaynardApp phone channel pins Vite and strips identity, cookies and credentials", async () => {
+  using app = Bun.serve({
+    hostname: "127.0.0.1", port: 0,
+    async fetch(req) {
+      return Response.json({ path: new URL(req.url).pathname, body: await req.text(),
+        auth: req.headers.get("authorization"), user: req.headers.get("tailscale-user-login"),
+        cookie: req.headers.get("cookie") }, { headers: { "set-cookie": "bad=1" } });
+    },
+  });
+  const { server, target } = preview();
+  const lifetime = new AbortController();
+  try {
+    const send = await peerChannel(sandbox("superserve", app.url.origin), target, { maynard: true }, lifetime);
+    const headers = new Headers({ authorization: "private", cookie: "test=1", "tailscale-user-login": "owner" });
+    const post = await send("/api/test", "POST", headers, "ok", lifetime.signal);
+    expect(post.headers.has("set-cookie")).toBe(false);
+    expect(await post.json()).toEqual({ path: "/api/test", body: "ok", auth: null, user: null, cookie: null });
+    await expect(send("//other/path", "GET", headers, undefined, lifetime.signal)).rejects.toThrow();
+  } finally {
+    lifetime.abort();
+    await server.stop(true);
+  }
 });

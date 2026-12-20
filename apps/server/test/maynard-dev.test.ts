@@ -2,7 +2,7 @@ import { expect, test } from "bun:test";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { pnpmLauncher } from "../src/vm/maynard-dev.ts";
+import { wantsDev, pnpmLauncher } from "../src/vm/maynard-dev.ts";
 
 test("only plain dev in the prebuilt root uses the Neon launcher", () => {
   const dir = mkdtempSync(join(tmpdir(), "maynard-dev-"));
@@ -11,6 +11,7 @@ test("only plain dev in the prebuilt root uses the Neon launcher", () => {
     mkdirSync(app);
     const script = pnpmLauncher
       .replace("/home/node/MaynardApp", app)
+      .replaceAll("/workspace/.vmbridge/maynard-dev.lock", join(dir, "lock"))
       .replace("$EUID", "0")
       .replace("/usr/local/bin/maynard", join(dir, "maynard"))
       .replace("/workspace/.vmbridge/npm/bin/pnpm", join(dir, "pnpm"));
@@ -31,5 +32,15 @@ test("only plain dev in the prebuilt root uses the Neon launcher", () => {
     expect(run(app)).toEqual(["pnpm"]);
   } finally {
     rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("early dev starts require an explicit whole request", () => {
+  for (const text of ["Start a dev server for me", "open a dev server", "pnpm run dev", "Please run pnpm dev."]) {
+    expect(wantsDev(text)).toBe(true);
+    expect(wantsDev({ text })).toBe(true);
+  }
+  for (const text of [null, "Do not start a dev server", "debug pnpm dev", "pnpm dev --local", "pnpm dev; echo hi"]) {
+    expect(wantsDev(text)).toBe(false);
   }
 });

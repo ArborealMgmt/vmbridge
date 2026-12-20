@@ -5,6 +5,7 @@ import { join } from "node:path";
 import { agent37Provider } from "../apps/server/src/providers/agent37.ts";
 import { sizeOf, type Box } from "../apps/server/src/providers/index.ts";
 import { baseSetupScript, prepareSnapshot } from "../apps/server/src/vm/bases.ts";
+import { installAgy } from "../apps/server/src/vm/pools.ts";
 import { check, t3Port } from "../apps/server/src/vm/runtime.ts";
 import { provideBranch, removeMachineBranches } from "./agent37-maynard-neon.ts";
 
@@ -128,7 +129,8 @@ if (action === "build") {
   const box = await driver.create(input);
   log(`Builder ${box.id}`);
   try {
-    await prepareSnapshot(box, "0.1.16", recipe);
+    await prepareSnapshot(box, "0.1.17", recipe);
+    await check(box, installAgy, "Installing Antigravity", 150_000);
     await check(box, `install -d -m 755 ${path}`, "Creating the image directory");
     await box.files.write(files, { mode: 0o644 });
     await upload(box, bytes);

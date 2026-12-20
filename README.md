@@ -65,6 +65,26 @@ AWS, which uses EC2 instances you already have, is experimental: it shows under 
 VM Bridge starts with `--enable-aws-provider` (on `run` or `service install`) or with
 `VMBRIDGE_ENABLE_AWS_PROVIDER=1` set. See [docs/PROVIDERS.md](docs/PROVIDERS.md).
 
+## Starting MaynardApp on Agent37
+
+A direct request such as “open a dev server” in a fresh private project root
+starts dev during T3 setup. Other prompts, plan mode and separate worktrees
+keep manual startup. Run `pnpm dev` at the prebuilt root to start or wait for
+the same launcher. Use `maynard node /opt/maynard-image/health.cjs` to verify
+the API and frontend. New private images include the pinned Antigravity CLI.
+Connections to older images still install it when needed.
+
+The optional Bun phone listener requires `VMBRIDGE_MAYNARD_PHONE_SOCKET` in a
+private runtime directory, `VMBRIDGE_MAYNARD_PHONE_LOGIN` and a Tailscale HTTPS
+origin on port 32671 in `VMBRIDGE_MAYNARD_PHONE_ORIGIN`. Use Tailscale Serve
+directly on the Unix socket. It owns the identity header. Never expose this
+listener through Funnel or another proxy. It can wake a private VM and reach
+its prebuilt dev server through T3. Use the link in
+`/workspace/.vmbridge/maynard-phone` while connected to Tailscale.
+The most recently opened link selects the sandbox for that browser, across
+tabs. Close old tabs before switching. Refresh manually to see code changes.
+The HTTP relay supports requests up to 16 MiB and omits WebSockets.
+
 ## Archiving private MaynardApp threads on Agent37
 
 New dedicated sandboxes become eligible for cleanup seven days after the last

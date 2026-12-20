@@ -1,4 +1,4 @@
-import { installMaynardDev, privateSkills } from "./vm/maynard-dev.ts";
+import { installMaynardDev, privateSkills, startMaynardDev } from "./vm/maynard-dev.ts";
 import { configurePools, poolCredentials, poolKey, usesPools } from "./vm/pools.ts";
 import { randomBytes } from "node:crypto";
 import { EventEmitter } from "node:events";
@@ -838,7 +838,7 @@ export class Fleet extends EventEmitter<FleetEvents> {
       watch.lap("open T3 socket");
       this.emit("wakeDetail", vm.id, "Reading T3's settings");
       if (credentials.poolKey) await configurePools(backend, credentials.poolKey, vm.t3Credentials !== fingerprint);
-      if (vm.privateProjectId) await installMaynardDev(box);
+      if (vm.privateProjectId) await installMaynardDev(box, process.env.VMBRIDGE_MAYNARD_PHONE_ORIGIN ? `${process.env.VMBRIDGE_MAYNARD_PHONE_ORIGIN}/_maynard/${vm.id}` : undefined);
       this.store.updateVm(vm.id, { t3Token: server.token, t3Version: version, t3Credentials: server.credentials, lastConnectedAt: Date.now() });
       await this.onConnect(vm.id, backend);
       watch.lap("read T3 config");
@@ -1506,6 +1506,7 @@ export class Fleet extends EventEmitter<FleetEvents> {
 
   /** A private T3 launch never falls back to a shared checkout, even after a failed restore. */
   async placePrivateThread(projectId: string, request: {
+    startDev?: boolean;
     threadId: string;
     commandId?: string;
     fingerprint: string;
@@ -1533,6 +1534,12 @@ export class Fleet extends EventEmitter<FleetEvents> {
       progress("Restoring a fresh MaynardApp sandbox");
       const vm = await this.create({ provider: "agent37", size: "4x8", project, signal, discardOnError: true });
       try {
+        signal.throwIfAborted();
+        const box = this.boxes.get(vm.id);
+        if (request.startDev && box && process.env.VMBRIDGE_MAYNARD_NEON_KEY_FILE) {
+          progress("Starting MaynardApp dev while T3 connects");
+          await startMaynardDev(box).catch(() => progress("Start dev with pnpm dev after T3 connects"));
+        }
         await this.setUp(vm.id, projectId, progress, { signal });
         signal.throwIfAborted();
         // Publish both routes before unlocking, including for retries with a generated thread ID.
