@@ -8,17 +8,22 @@ import { baseSetupScript, prepareSnapshot } from "../apps/server/src/vm/bases.ts
 import { check, t3Port } from "../apps/server/src/vm/runtime.ts";
 import { provideBranch, removeMachineBranches } from "./agent37-maynard-neon.ts";
 
-const [action, arg, directory, source] = process.argv.slice(2);
+const [action, arg, directory, source, revision] = process.argv.slice(2);
 const keyFile = process.env.AGENT37_KEY_FILE;
 if (!keyFile || !action || !arg) {
-  throw new Error("Set AGENT37_KEY_FILE. Use build recipe.sh script-directory source.pack, restore snapshot-id [provided], remove-image snapshot-id or start/health/stop/discard sandbox-id (start sandbox-id [neon|provided|local]; discard sandbox-id keep-branch skips Neon cleanup).");
+  throw new Error("Set AGENT37_KEY_FILE. Use build recipe.sh script-directory source.pack full-sha, restore snapshot-id|current [provided], remove-image snapshot-id or start/health/stop/discard sandbox-id (start sandbox-id [neon|provided|local]; discard sandbox-id keep-branch skips Neon cleanup).");
 }
 const driver = agent37Provider.open({ values: { apiKey: (await Bun.file(keyFile).text()).trim() } });
-const restoredLabels = { purpose: "maynard-restore" };
+const managed: Record<string, string> = process.env.MAYNARD_REBUILD === "1" ? { owner: "cena-rebuild" } : {};
+const restoredLabels = { purpose: "maynard-restore", ...managed };
+const builderLabels = { purpose: "maynard-prebuild", ...managed };
+async function result(id: string) {
+  if (process.env.MAYNARD_RESULT_FILE) await Bun.write(process.env.MAYNARD_RESULT_FILE, id + "\n");
+}
 const input = {
   key: `maynard-${crypto.randomUUID().slice(0, 12)}`,
   size: sizeOf("agent37", "4x8"),
-  labels: { purpose: "maynard-prebuild" },
+  labels: builderLabels,
   ports: [t3Port],
 };
 const log = (message: string) => console.log(new Date().toISOString(), message);
@@ -69,6 +74,23 @@ async function installKey(box: Box) {
   return true;
 }
 
+// A dev retry can create another branch while we destroy the sandbox. Automated
+// rebuilds require both sweeps to succeed before they can promote an image.
+async function discard(id: string, keepBranch = false) {
+  const machine = machineFor(id);
+  try {
+    await removeMachineBranches(machine, log);
+  } catch (error) {
+    if (!keepBranch) throw new Error(`${(error as Error).message} Sandbox kept; retry, or pass keep-branch to discard it anyway.`);
+    log(`Neon branch not removed (${(error as Error).message}); it expires on its own.`);
+  }
+  await driver.destroy(id);
+  await removeMachineBranches(machine, log).catch(error => {
+    if (managed.owner) throw error;
+    log(`Second Neon sweep failed (${(error as Error).message}); any branch expires on its own.`);
+  });
+}
+
 async function upload(box: Box, bytes: Uint8Array) {
   // Bound the retry cost of a lost exec response. Retrying a part overwrites the same bytes.
   const stride = 4 * 1024 * 1024;
@@ -93,6 +115,7 @@ async function upload(box: Box, bytes: Uint8Array) {
 }
 
 if (action === "build") {
+  if (!revision || !/^[0-9a-f]{40}$/.test(revision)) throw new Error("Expected the full MaynardApp commit after the Git pack.");
   if (!directory || !source || !driver.snapshot) throw new Error("Expected recipe, script directory and tracked Git pack.");
   const recipe = baseSetupScript(arg);
   const files: Record<string, string> = {};
@@ -111,7 +134,7 @@ if (action === "build") {
     await upload(box, bytes);
     // Agent37 can lose an exec response during a long build. Only poll a marker after launch.
     const state = "/var/log/maynard-build.log";
-    await check(box, `umask 022; nohup setsid bash -c 'bash ${path}/prebuild.sh ${digest} && echo SUCCESS || echo FAILED' >${state} 2>&1 </dev/null &`, "Starting prebuild");
+    await check(box, `umask 022; nohup setsid bash -c 'bash ${path}/prebuild.sh ${digest} ${revision} && echo SUCCESS || echo FAILED' >${state} 2>&1 </dev/null &`, "Starting prebuild");
     const deadline = Date.now() + 55 * 60_000;
     for (;;) {
       await Bun.sleep(30_000);
@@ -125,13 +148,19 @@ if (action === "build") {
       log("Prebuild in progress");
     }
     await check(box, `bash ${path}/seal.sh`, "Checking and sealing the builder", 240_000);
-    log(`Private snapshot ${await driver.snapshot(box)}`);
+    const snapshot = await driver.snapshot(box);
+    await result(snapshot);
+    log(`Private snapshot ${snapshot}`);
   } finally {
     await driver.destroy(box.id);
   }
 } else if (action === "restore") {
   if (directory !== undefined && directory !== "provided") throw new Error(`Unknown restore mode ${directory}; omit it or use provided.`);
-  const box = await driver.create({ ...input, labels: restoredLabels }, arg);
+  const image = arg === "current"
+    ? (await Bun.file(process.env.MAYNARD_IMAGE_STATE ?? `${process.env.HOME}/agent37-669/state/images.json`).json()).current
+    : arg;
+  if (typeof image !== "string" || !/^[a-z0-9]{1,63}$/i.test(image)) throw new Error("Invalid private image ID.");
+  const box = await driver.create({ ...input, labels: restoredLabels }, image);
   log(`Restore ${box.id}`);
   try {
     await verify(box);
@@ -141,6 +170,7 @@ if (action === "build") {
     else log(await installKey(box)
       ? "Verified. Installed the Neon key; the sandbox creates its own branch when dev or db:* first needs one."
       : "Verified. No NEON_API_KEY on the host, so the sandbox has no Neon key yet; start installs it.");
+    await result(box.id);
     log(`Start dev with: bun scripts/agent37-maynard.ts start ${box.id}`);
   } catch (error) {
     await driver.destroy(box.id);
@@ -148,21 +178,11 @@ if (action === "build") {
   }
 } else if (["start", "health", "stop", "discard"].includes(action)) {
   const matches = await driver.list(restoredLabels);
-  if (!matches.some(vm => vm.id === arg && vm.labels?.purpose === restoredLabels.purpose)) {
+  if (!matches.some(vm => vm.id === arg && vm.labels?.purpose === restoredLabels.purpose && (!managed.owner || vm.labels.owner === managed.owner))) {
     throw new Error("Expected a sandbox created by this pilot's restore command.");
   }
   if (action === "discard") {
-    // Delete the branch (a copy of production data) before the sandbox. Without NEON_API_KEY or on a
-    // Neon error, keep the sandbox unless the operator passes keep-branch; the branch then expires in two days.
-    try {
-      await removeMachineBranches(machineFor(arg), log);
-    } catch (error) {
-      if (directory !== "keep-branch") throw new Error(`${(error as Error).message} Sandbox kept; retry, or pass keep-branch to discard it anyway.`);
-      log(`Neon branch not removed (${(error as Error).message}); it expires on its own.`);
-    }
-    await driver.destroy(arg);
-    // The guest may have recreated one in between (a dev retry or db:* in flight). Best effort.
-    await removeMachineBranches(machineFor(arg), log).catch(error => log(`Second Neon sweep failed (${(error as Error).message}); any branch expires on its own.`));
+    await discard(arg, directory === "keep-branch");
   } else {
     const box = await driver.connect(arg);
     if (action === "start") {
@@ -188,6 +208,16 @@ if (action === "build") {
       log(await check(box, `${launcher} && maynard node scripts/development/session.js stop dev`, "Stopping dev"));
     } else {
       log(await check(box, `maynard node ${path}/health.cjs`, "App probe"));
+    }
+  }
+} else if (action === "sweep" && arg === "cena-rebuild" && managed.owner === arg) {
+  // Called under the host rebuild lock. Manual restores share purpose but never owner.
+  for (const labels of [builderLabels, restoredLabels]) {
+    for (const vm of await driver.list(labels)) {
+      if (vm.labels?.purpose !== labels.purpose || vm.labels?.owner !== arg) continue;
+      log(`Cleaning up interrupted ${labels.purpose} ${vm.id}`);
+      if (labels === restoredLabels) await discard(vm.id);
+      else await driver.destroy(vm.id);
     }
   }
 } else if (action === "remove-image") {
