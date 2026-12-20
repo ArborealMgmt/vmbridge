@@ -28,7 +28,7 @@ const fs = require("node:fs");
 const net = require("node:net");
 const http = require("node:http");
 const { once } = require("node:events");
-const { secret, proof, port, environmentId, maynard } = JSON.parse(fs.readFileSync(0, "utf8"));
+const { secret, proof, port, environmentId, maynard, privateSocket } = JSON.parse(fs.readFileSync(0, "utf8"));
 const host = "127.0.0.1";
 const limit = ${peerRequestBytes};
 const isUpload = (method, path, type) => method === "POST" && ${bundleUpload}.test(path) && type === "${bundleType}";
@@ -157,7 +157,13 @@ const server = net.createServer(socket => {
       server.close();
       clearTimeout(startup);
       const ready = () => send({ proof });
-      if (port) http.createServer((req, res) => receive(req, res).catch(() => res.destroy())).listen(port, host, ready);
+      if (privateSocket) {
+        // The Maynard relay is only for the agent account, never an HTTP preview or browser.
+        process.umask(0o077);
+        const path = "${root}/maynard-mcp/relay.sock";
+        fs.rmSync(path, { force: true });
+        http.createServer((req, res) => receive(req, res).catch(() => res.destroy())).listen(path, ready);
+      } else if (port) http.createServer((req, res) => receive(req, res).catch(() => res.destroy())).listen(port, host, ready);
       else ready();
       return;
     }
@@ -199,11 +205,11 @@ server.listen(0, host, () => fs.writeFileSync(process.argv[1], String(server.add
 `;
 
 /** Secrets travel on stdin, never through argv, the process environment or a log. */
-export function peerProgram(secret: string, proof: string, port: number, environmentId: string, maynard = false) {
+export function peerProgram(secret: string, proof: string, port: number, environmentId: string, maynard = false, privateSocket = false) {
   return `export PATH="${root}/node/bin:$PATH"
 ready=$(mktemp)
 setsid nohup node -e ${quote(agent)} "$ready" >/dev/null 2>&1 <<'INPUT' &
-${JSON.stringify({ secret, proof, port, environmentId, maynard })}
+${JSON.stringify({ secret, proof, port, environmentId, maynard, privateSocket })}
 INPUT
 for _ in $(seq 50); do [ -s "$ready" ] && break; sleep 0.1; done
 cat "$ready"

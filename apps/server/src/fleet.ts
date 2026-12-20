@@ -1,3 +1,4 @@
+import { installMcp } from "./bun/maynard-mcp.ts";
 import { installBrowser } from "./vm/maynard-browser.ts";
 import { installMaynardDev, privateSkills, startMaynardDev } from "./vm/maynard-dev.ts";
 import { configurePools, poolCredentials, poolKey, usesPools } from "./vm/pools.ts";
@@ -174,6 +175,7 @@ interface PlacementOptions {
  */
 export class Fleet extends EventEmitter<FleetEvents> {
   private readonly backends = new Map<string, Backend>();
+  private readonly maynardChannels = new Map<string, AbortController>();
   private readonly boxes = new Map<string, Box>();
   /**
    * VMs running and prepared (sign-ins, tools and skills in place), whether or not T3 answers yet. OpenCode needs only
@@ -265,6 +267,7 @@ export class Fleet extends EventEmitter<FleetEvents> {
   ) {
     super();
     this.on("offline", (vmId) => this.opencodes.delete(vmId));
+    this.on("offline", (vmId) => this.maynardChannels.get(vmId)?.abort());
     this.bases = new Bases(
       store,
       (provider) => this.driver(provider),
@@ -845,10 +848,30 @@ export class Fleet extends EventEmitter<FleetEvents> {
       this.emit("wakeDetail", vm.id, "Reading T3's settings");
       if (credentials.poolKey) await configurePools(backend, credentials.poolKey, vm.t3Credentials !== fingerprint);
       if (vm.privateProjectId) await installMaynardDev(box, process.env.VMBRIDGE_MAYNARD_PHONE_ORIGIN ? `${process.env.VMBRIDGE_MAYNARD_PHONE_ORIGIN}/_maynard/${vm.id}` : undefined);
+      const oid = process.env.VMBRIDGE_MAYNARD_MCP_OID;
+      const projectId = vm.privateProjectId;
+      if (oid && projectId && process.env.VMBRIDGE_MAYNARD_MCP_HELPER &&
+          maynardPointer(this.store.project(projectId) ?? undefined, vm.provider, vm.size)) {
+        this.maynardChannels.get(vm.id)?.abort();
+        const lifetime = new AbortController();
+        this.maynardChannels.set(vm.id, lifetime);
+        lifetime.signal.addEventListener("abort", () => this.maynardChannels.delete(vm.id), { once: true });
+        await installMcp(box, backend, oid, lifetime, () => {
+          const current = this.store.vm(vm.id);
+          const project = this.store.project(projectId);
+          return current?.privateProjectId === projectId && current.state !== "gone" &&
+            Boolean(maynardPointer(project ?? undefined, current.provider, current.size)) &&
+            Boolean(project?.vms.some(entry => entry.vmId === vm.id && entry.checkoutPath === maynardRoot));
+        }).catch(() => {
+          lifetime.abort();
+          this.failed("prepare Maynard MCP", new Error("Maynard connector setup failed"), { vmId: vm.id, provider: vm.provider });
+        });
+      }
       this.store.updateVm(vm.id, { t3Token: server.token, t3Version: version, t3Credentials: server.credentials, lastConnectedAt: Date.now() });
       await this.onConnect(vm.id, backend);
       watch.lap("read T3 config");
     } catch (error) {
+      this.maynardChannels.get(vm.id)?.abort();
       await backend.close();
       throw error;
     }
@@ -2098,6 +2121,7 @@ printf '%s' "$base"`,
 
   close() {
     this.closed = true;
+    for (const channel of this.maynardChannels.values()) channel.abort();
     for (const backend of this.backends.values()) backend.close();
     this.backends.clear();
   }
