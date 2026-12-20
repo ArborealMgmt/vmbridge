@@ -6,14 +6,18 @@ const owner = "test@github";
 const vm = "a0000000000b";
 const select = "/_maynard/" + vm;
 function route(path: string, extra = {}, method = "GET") {
-  const headers = { host: new URL(origin).host, "tailscale-user-login": owner, ...extra };
-  return phoneRequest(new Request(origin + path, { headers, method }), origin, owner);
+  const headers = { host: "localhost", "x-forwarded-host": new URL(origin).host, "tailscale-user-login": owner, ...extra };
+  return phoneRequest(new Request("http://localhost" + path, { headers, method }), origin, owner);
 }
 test("only the owner can select a MaynardApp sandbox and use its root", () => {
   expect(route(select)).toEqual({ id: vm, select: true });
   expect(route(select, { "tailscale-user-login": "" })).toBeUndefined();
   expect(route(select, { "tailscale-user-login": "other" })).toBeUndefined();
   expect(route(select, { host: "other" })).toBeUndefined();
+  expect(route(select, { "x-forwarded-host": "" })).toBeUndefined();
+  expect(route(select, { "x-forwarded-host": "other:32671" })).toBeUndefined();
+  expect(route(select, { "x-forwarded-host": "test.example.ts.net" })).toBeUndefined();
+  expect(route(select, { "tailscale-funnel-request": "?1" })).toBeUndefined();
   expect(route(select + "/api")).toBeUndefined();
   expect(route("/")).toBeUndefined();
   const cookie = "other=1; __Host-maynard-vm=" + vm;

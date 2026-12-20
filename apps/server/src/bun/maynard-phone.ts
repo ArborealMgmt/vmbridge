@@ -12,7 +12,10 @@ const cookie = "__Host-maynard-vm";
 export function phoneRequest(request: Request, origin: string, owner: string) {
   const headers = request.headers;
   const url = new URL(request.url);
-  if (!owner || headers.get("tailscale-user-login") !== owner || headers.get("host") !== new URL(origin).host ||
+  // Serve rewrites Host for a Unix backend and overwrites X-Forwarded-Host
+  // with the original authority. Only trust this on the private Serve socket.
+  if (!owner || headers.get("tailscale-user-login") !== owner || headers.has("tailscale-funnel-request") ||
+      headers.get("host") !== "localhost" || headers.get("x-forwarded-host") !== new URL(origin).host ||
       (headers.has("origin") && headers.get("origin") !== origin) ||
       (!["GET", "HEAD"].includes(request.method) && headers.get("origin") !== origin) ||
       headers.has("upgrade") || url.pathname.startsWith("//")) return;
